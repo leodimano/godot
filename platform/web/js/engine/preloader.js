@@ -26,6 +26,26 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 		}), { headers: response.headers });
 	}
 
+	// Counts a response's bytes into load_status as they arrive, keeping none.
+	function trackProgress(response, load_status) {
+		const reader = response.body.getReader();
+		function pump() {
+			return reader.read().then(function (result) {
+				if (result.value) {
+					load_status.loaded += result.value.length;
+				}
+				if (result.done) {
+					load_status.done = true;
+					return Promise.resolve();
+				}
+				return pump();
+			});
+		}
+		pump().catch(function () {
+			load_status.done = true;
+		});
+	}
+
 	function loadFetch(file, tracker, fileSize, raw) {
 		tracker[file] = {
 			total: fileSize || 0,
@@ -36,11 +56,15 @@ const Preloader = /** @constructor */ function () { // eslint-disable-line no-un
 			if (!response.ok) {
 				return Promise.reject(new Error(`Failed loading file '${file}'`));
 			}
-			const tr = getTrackedResponse(response, tracker[file]);
 			if (raw) {
-				return Promise.resolve(tr);
+				// The fetch's own response is handed on, and progress is counted on
+				// a copy: a browser only keeps the engine's compiled code between
+				// visits for a response that came from its own fetch, not for one
+				// rebuilt around a stream.
+				trackProgress(response.clone(), tracker[file]);
+				return Promise.resolve(response);
 			}
-			return tr.arrayBuffer();
+			return getTrackedResponse(response, tracker[file]).arrayBuffer();
 		});
 	}
 

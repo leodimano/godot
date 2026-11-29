@@ -92,7 +92,14 @@ const Engine = (function () {
 					// Make sure to test that when refactoring.
 					return new Promise(function (resolve, reject) {
 						promise.then(function (response) {
-							const cloned = new Response(response.clone().body, { 'headers': [['content-type', 'application/wasm']] });
+							// Rebuilding the response loses the browser's compiled-code cache,
+							// so that is only done when the server sent a type the streaming
+							// compile would refuse.
+							const type = (response.headers.get('content-type') || '').trim().toLowerCase();
+							let cloned = response.clone();
+							if (type !== 'application/wasm') {
+								cloned = new Response(cloned.body, { 'headers': [['content-type', 'application/wasm']] });
+							}
 							Godot(me.config.getModuleConfig(loadPath, cloned)).then(function (module) {
 								const paths = me.config.persistentPaths;
 								module['initFS'](paths).then(function (err) {
