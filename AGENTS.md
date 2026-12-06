@@ -4,9 +4,10 @@
 
 - The fork is named **Wild**. Keep the upstream Godot version separate from the
   fork's independent semantic version.
-- The agreed first-release display is `Godot 4.7.2 — Wild v0.1.0`, with the
-  planned Git tag `4.7.2-wild-v0.1.0`. This is a naming convention, not an
-  instruction to create a tag, publish a release, or change build metadata now.
+- The first release is `Godot 4.7.2 — Wild v0.1.0`, with the Git tag
+  `4.7.2-wild-v0.1.0`. A later release uses the same form. Create a tag or
+  publish a release only when the owner asks for it. The build metadata does
+  not contain the Wild version.
 - The tag is a composite identifier; Wild's SemVer component is `0.1.0`.
   Preserve Godot's upstream version fields. Do not use build metadata as an
   ordered version or treat the fork label as a bytecode compatibility check.
@@ -43,7 +44,13 @@
   `--no-daemon` for Gradle.
 - Make small cohesive commits with explanatory bodies. Do not add release tags,
   version bumps, or compatibility migrations for unreleased development work.
-- Update `WILD_CHANGELOG.md` with each completed engine capability. Record the
-  date, related commits, motivation, behavior and verified results/limitations.
-  Keep upstream `CHANGELOG.md` intact. Separate measured application outcomes
-  from engine correctness checks; never turn pending validation into a result.
+- Update `WILD_CHANGELOG.md` with each change that a user can see. Follow Keep
+  a Changelog: put the line under `[Unreleased]`, in the group Added, Changed,
+  Deprecated, Removed, Fixed or Security, then in the engine area. Write one
+  full sentence for each change. Do not put test results, measurements or
+  reasons there. Keep upstream `CHANGELOG.md` intact.
+- Update `WILD_VALIDATION.md` with each completed engine capability. Record
+  the date, related commits, cause, change, verified results and limits.
+  Separate measured application outcomes from engine correctness checks; never
+  turn pending validation into a result.
+- Write both files in ASD-STE100 (Simplified Technical English).
