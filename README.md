@@ -16,10 +16,11 @@ That release is our pinned comparison baseline; `main` contains our engine chang
 Use this comparison to review the fork's changes, rather than comparing against
 the upstream development branch, `godotengine/godot:master`.
 
-The [Wild changelog](WILD_CHANGELOG.md) records our timeline, reasons for each
-change, measured results and validation limits. [CHANGELOG.md](CHANGELOG.md)
-remains the upstream Godot changelog. Wild is unreleased; its planned first
-release label is `Godot 4.7.2 — Wild v0.1.0`.
+The [Wild changelog](WILD_CHANGELOG.md) lists the changes of each Wild
+release. The [Wild validation record](WILD_VALIDATION.md) gives the reason for
+each change, the measured results and the limits. [CHANGELOG.md](CHANGELOG.md)
+remains the upstream Godot changelog. The first Wild release is
+`Godot 4.7.2 — Wild v0.1.0`.
 
 ## 2D and 3D cross-platform game engine
 
