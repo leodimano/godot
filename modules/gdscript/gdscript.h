@@ -30,6 +30,7 @@
 
 #pragma once
 
+#include "gdscript_compilation_context.h"
 #include "gdscript_function.h"
 
 #include "core/debugger/engine_debugger.h"
@@ -83,7 +84,6 @@ class GDScript : public Script {
 	friend class GDScriptFunction;
 	friend class GDScriptAnalyzer;
 	friend class GDScriptCompiler;
-	friend class GDScriptCompilationContext;
 	friend class GDScriptBytecodeWriter;
 	friend class GDScriptBytecodeReader;
 	friend class GDScriptDocGen;
@@ -173,6 +173,8 @@ private:
 	GDScriptFunction *static_initializer = nullptr; // `@static_initializer()` special function.
 
 	Error _static_init();
+	// Only teardown and reader rollback can discard storage held by a linked graph.
+	void clear();
 	void _static_default_init(); // Initialize static variables with default values based on their types.
 
 	SelfList<GDScriptInstance>::List instances;
@@ -185,7 +187,9 @@ private:
 	// A cached compiled generation cannot be mixed with another bundle.
 	String compiled_bundle;
 	String compiled_bundle_digest;
-	uint64_t compilation_initialization_order = 0;
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEvents load_events;
+#endif
 	bool retain_static_data = false;
 	bool path_valid = false; // False if using default path.
 	StringName local_name; // Inner class identifier or `class_name`.
@@ -241,8 +245,6 @@ public:
 	}
 
 	_FORCE_INLINE_ StringName get_local_name() const { return local_name; }
-
-	void clear();
 
 	// Cancels all functions of the script that are are waiting to be resumed after using await.
 	void cancel_pending_functions(bool warn);
@@ -426,6 +428,9 @@ class GDScriptLanguage : public ScriptLanguage {
 	Vector<Variant> global_array;
 	HashMap<StringName, int> globals;
 	HashMap<StringName, Variant> named_globals;
+#ifdef TOOLS_ENABLED
+	HashMap<StringName, String> export_scene_scripts;
+#endif
 	Vector<int> global_array_empty_indexes;
 
 	struct CallLevel {
@@ -586,6 +591,10 @@ public:
 	// These two functions should be used when behavior needs to be consistent between in-editor and running the scene
 	bool has_any_global_constant(const StringName &p_name) { return named_globals.has(p_name) || globals.has(p_name); }
 	Variant get_any_global_constant(const StringName &p_name);
+	String get_scene_autoload_script_path(const StringName &p_name);
+#ifdef TOOLS_ENABLED
+	void set_export_scene_script(const StringName &p_name, const String &p_path) { export_scene_scripts.insert(p_name, p_path); }
+#endif
 
 	_FORCE_INLINE_ static GDScriptLanguage *get_singleton() { return singleton; }
 

@@ -50,19 +50,20 @@ def main():
     args.log_directory.mkdir(parents=True, exist_ok=True)
     process_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
 
-    def run(label, command, success=True):
+    def run(label, command, *, exit_codes=(0,), expected_error=None):
         result = subprocess.run(command, capture_output=True, text=True, timeout=120, **process_options)
         log = result.stdout + result.stderr
         (args.log_directory / f"{label}.log").write_text(log, encoding="utf-8")
-        if success:
-            assert result.returncode == 0, (label, log[-6000:])
+        assert result.returncode in exit_codes, (label, result.returncode, log[-6000:])
+        if expected_error is None:
             assert not any(marker in log for marker in ["ERROR:", "WARNING:", "SCRIPT ERROR:"]), (label, log[-6000:])
         else:
-            assert result.returncode != 0, (label, log[-6000:])
+            assert expected_error in log, (label, log[-6000:])
         return log
 
     with tempfile.TemporaryDirectory(prefix="godot-compiled-export-") as temporary:
         root = Path(temporary)
+        override = root / "override.cfg"
         project = root / "project"
         shutil.copytree(Path(__file__).parent / "export_runtime", project, ignore=shutil.ignore_patterns(".godot"))
         preset = project / "export_presets.cfg"
@@ -86,6 +87,35 @@ def main():
         with (project / "project.godot").open("a", encoding="utf-8") as file:
             file.write("\n[debug]\ngdscript/compiled_load_profile=true\n")
         run("import", [editor, "--headless", "--path", str(project), "--editor", "--import"])
+        for label, flags in [("source", []), ("source-right-first", ["--right-first"])]:
+            source = run(label, [editor, "--headless", "--path", str(project), "--", "--verify-source", *flags])
+            assert "SOURCE_EXPORT_CHECK []" in source, source
+        source_loop = run(
+            "source-loop",
+            [editor, "--headless", "--path", str(project), "--main-loop", "CompiledExportLoop"],
+            expected_error="Identifier not found: Startup",
+        )
+        assert "CUSTOM_LOOP [true, false, true, false, true]" in source_loop
+        source_override = project / "override.cfg"
+        missing_global = '[autoload]\nStartup="res://startup.gd"\n'
+        source_override.write_text(missing_global, encoding="utf-8")
+        source_missing = run(
+            "source-missing-global",
+            [
+                editor,
+                "--headless",
+                "--path",
+                str(project),
+                "--quit-after",
+                "2",
+                "--",
+                "--verify-source",
+                "--verify-loader",
+            ],
+            expected_error='Identifier "Startup" not declared',
+        )
+        assert "INDEPENDENT_LOADER_READY" in source_missing and "SOURCE_EXPORT_CHECK" not in source_missing
+        source_override.unlink()
         for profile, template in [("debug", args.debug_template), ("release", args.release_template)]:
             if not template:
                 continue
@@ -116,8 +146,8 @@ def main():
                 manifest = json.loads(files[".godot/compiled/gdscript.manifest.json"])
                 assert manifest["debug"] == (profile == "debug")
                 assert manifest["compression"] == ("zstd" if compression else "none")
-                assert len(manifest["script_paths"]) == 4, manifest
-                for source in ("main", "peer", "data", "startup"):
+                assert len(manifest["script_paths"]) == 18, manifest
+                for source in ("main", "peer", "data", "startup", "loader", "deferred"):
                     assert b"gdscript.gdbc" in files[f"{source}.gd.remap"]
                 if args.wsl_distribution:
                     runner = ["wsl", "-d", args.wsl_distribution, "--exec"]
@@ -127,33 +157,58 @@ def main():
                     command = runner + [linux_path]
                 else:
                     command = [str(executable)]
-                log = run(stem + "-run", command + ["--headless", "--", "--verify"])
-                report = next(
-                    json.loads(line.split(" ", 1)[1])
-                    for line in log.splitlines()
-                    if line.startswith("COMPILED_EXPORT_RESULT ")
-                )
-                assert report == {"compiled": True, "failures": [], "architecture": args.architecture}, report
-                profiles = [
-                    json.loads(line.split(" ", 1)[1])
-                    for line in log.splitlines()
-                    if line.startswith("GDSCRIPT_BYTECODE_LOAD ")
-                ]
-                if profile == "debug":
-                    assert profiles and all(
-                        item["succeeded"] and item["source_pipeline_entries"] == 0 for item in profiles
+                expected = {"compiled": True, "failures": [], "architecture": args.architecture}
+                for extra in (False, True):
+                    flags = ["--headless", "--quit-after", "10", "--", "--verify"]
+                    label = stem + "-run"
+                    if extra:
+                        # Register an extra singleton before Startup to change the target slot.
+                        override.write_text('[autoload]\nLocalScene="*res://startup.tscn"\n', encoding="utf-8")
+                        flags.extend(["--extra-singleton", "--right-first"])
+                        label += "-extra"
+                    log = run(label, command + flags)
+                    report = next(
+                        json.loads(line.split(" ", 1)[1])
+                        for line in log.splitlines()
+                        if line.startswith("COMPILED_EXPORT_RESULT ")
                     )
-                else:
-                    assert not profiles
+                    assert report == expected, report
+                    override.unlink(missing_ok=True)
+                    profiles = [
+                        json.loads(line.split(" ", 1)[1])
+                        for line in log.splitlines()
+                        if line.startswith("GDSCRIPT_BYTECODE_LOAD ")
+                    ]
+                    if profile == "debug":
+                        assert profiles and all(
+                            item["succeeded"] and item["source_pipeline_entries"] == 0 for item in profiles
+                        )
+                    else:
+                        assert not profiles
+                override.write_text('[application]\nrun/main_loop_type="CompiledExportLoop"\n', encoding="utf-8")
+                loop = run(stem + "-loop", command + ["--headless"], expected_error="Unknown GDScript global 'Startup'")
+                assert "CUSTOM_LOOP [true, false, true, false, true]" in loop
+                override.unlink()
                 print(
                     f"PASS {args.platform} {args.architecture} {profile}, "
                     f"compression={manifest['compression']}, source-free runtime"
                 )
+        # Keep the node but remove its global name. Another singleton can occupy the old slot.
+        override.write_text(missing_global, encoding="utf-8")
+        log = run(
+            "missing-global",
+            command + ["--headless", "--quit-after", "2", "--", "--verify", "--verify-loader"],
+            exit_codes=(0,),
+            expected_error="Unknown GDScript global 'Startup'",
+        )
+        assert "INDEPENDENT_LOADER_READY" in log and "COMPILED_EXPORT_RESULT" not in log
+        override.unlink()
+        print("PASS missing autoload global is rejected")
         preset.write_text(
             (base_preset + template_options).replace('exclude_filter=""', 'exclude_filter="peer.gd"'),
             encoding="utf-8",
         )
-        log = run(
+        run(
             "missing-dependency",
             [
                 editor,
@@ -164,9 +219,9 @@ def main():
                 preset_name,
                 str(root / "invalid.pck"),
             ],
-            success=False,
+            exit_codes=(1,),
+            expected_error="absent from the export selection",
         )
-        assert "absent from the export selection" in log, log[-6000:]
         print("PASS missing selected dependency is rejected")
 
 

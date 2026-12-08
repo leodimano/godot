@@ -45,10 +45,14 @@ uint32_t GDScriptBytecodeImage::key_hash(const Variant &p_key) {
 	return UINT32_MAX; // Non-string keys retain the general linear lookup path.
 }
 
-Error GDScriptBytecodeImage::open(const Vector<uint8_t> &p_bytes) {
+void GDScriptBytecodeImage::clear() {
 	buffer.clear();
 	atoms.clear();
 	node_count = 0;
+}
+
+Error GDScriptBytecodeImage::open(const Vector<uint8_t> &p_bytes) {
+	clear();
 	if (p_bytes.size() < HEADER_SIZE || p_bytes.size() > MAX_BYTES) {
 		return ERR_INVALID_DATA;
 	}

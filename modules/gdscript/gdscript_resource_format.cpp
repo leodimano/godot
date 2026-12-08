@@ -41,7 +41,7 @@
 
 Ref<Resource> ResourceFormatLoaderGDScript::load(const String &p_path, const String &p_original_path, Error *r_error, bool p_use_sub_threads, float *r_progress, CacheMode p_cache_mode) {
 	if (p_path.get_extension().to_lower() == "gdbc") {
-		// A compiled graph is published as one generation. Partial replacement
+		// A compiled graph shares script and constant identities. Partial replacement
 		// would mix class identities, so unsupported cache modes fail explicitly.
 		if (p_cache_mode != CACHE_MODE_REUSE && p_cache_mode != CACHE_MODE_IGNORE_DEEP) {
 			if (r_error) {

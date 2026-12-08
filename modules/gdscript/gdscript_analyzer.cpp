@@ -42,7 +42,6 @@
 #include "core/object/class_db.h"
 #include "core/object/script_language.h"
 #include "core/templates/hash_map.h"
-#include "scene/main/node.h"
 
 #if defined(TOOLS_ENABLED) && !defined(DISABLE_DEPRECATED)
 #define SUGGEST_GODOT4_RENAMES
@@ -51,6 +50,18 @@
 
 #define UNNAMED_ENUM "<anonymous enum>"
 #define ENUM_SEPARATOR "."
+
+static String get_autoload_script_path(const ProjectSettings::AutoloadInfo &p_autoload, bool &r_scene) {
+	const String type = ResourceLoader::get_resource_type(p_autoload.path);
+	r_scene = type == "PackedScene";
+	if (type == "GDScript") {
+		return p_autoload.path;
+	}
+	if (r_scene) {
+		return GDScriptLanguage::get_singleton()->get_scene_autoload_script_path(p_autoload.name);
+	}
+	return String();
+}
 
 static MethodInfo info_from_utility_func(const StringName &p_function) {
 	ERR_FAIL_COND_V(!Variant::has_utility_function(p_function), MethodInfo());
@@ -344,6 +355,9 @@ void GDScriptAnalyzer::get_class_node_current_scope_classes(GDScriptParser::Clas
 }
 
 Error GDScriptAnalyzer::resolve_class_inheritance(GDScriptParser::ClassNode *p_class, const GDScriptParser::Node *p_source) {
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEventScope event_scope(p_class->stage_events, GDScriptLoadEventScope::INHERITANCE);
+#endif
 	if (p_source == nullptr && parser->has_class(p_class)) {
 		p_source = p_class;
 	}
@@ -805,22 +819,12 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 			}
 		} else if (ProjectSettings::get_singleton()->has_autoload(first) && ProjectSettings::get_singleton()->get_autoload(first).is_singleton) {
 			const ProjectSettings::AutoloadInfo &autoload = ProjectSettings::get_singleton()->get_autoload(first);
-			String script_path;
-			if (ResourceLoader::get_resource_type(autoload.path) == "PackedScene") {
-				// Try to get script from scene if possible.
-				if (GDScriptLanguage::get_singleton()->has_any_global_constant(autoload.name)) {
-					Variant constant = GDScriptLanguage::get_singleton()->get_any_global_constant(autoload.name);
-					Node *node = Object::cast_to<Node>(constant);
-					if (node != nullptr) {
-						Ref<GDScript> scr = node->get_script();
-						if (scr.is_valid()) {
-							script_path = scr->get_script_path();
-						}
-					}
-				}
-			} else if (ResourceLoader::get_resource_type(autoload.path) == "GDScript") {
-				script_path = autoload.path;
-			}
+			bool scene;
+			const String script_path = get_autoload_script_path(autoload, scene);
+#ifdef TOOLS_ENABLED
+			// Type information from the editor does not load the scene in the game.
+			GDScriptLoadEventScope::IgnoreSceneType lookup_scope(scene);
+#endif
 			if (script_path.is_empty()) {
 				return bad_type;
 			}
@@ -834,6 +838,9 @@ GDScriptParser::DataType GDScriptAnalyzer::resolve_datatype(GDScriptParser::Type
 				return bad_type;
 			}
 			result = ref->get_parser()->head->get_datatype();
+#ifdef TOOLS_ENABLED
+			result.scene_autoload = scene && GDScriptLoadEventScope::in_worker();
+#endif
 		} else if (ClassDB::has_enum(parser->current_class->base_type.native_type, first)) {
 			// Native enum in current class.
 			result = make_native_enum_type(first, parser->current_class->base_type.native_type);
@@ -968,6 +975,9 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 	ERR_FAIL_INDEX(p_index, p_class->members.size());
 
 	GDScriptParser::ClassNode::Member &member = p_class->members.write[p_index];
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEventScope event_scope(member.load_events);
+#endif
 	if (p_source == nullptr && parser->has_class(p_class)) {
 		p_source = member.get_source_node();
 	}
@@ -1266,6 +1276,9 @@ void GDScriptAnalyzer::resolve_class_member(GDScriptParser::ClassNode *p_class, 
 }
 
 void GDScriptAnalyzer::resolve_class_interface(GDScriptParser::ClassNode *p_class, const GDScriptParser::Node *p_source) {
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEventScope event_scope(p_class->stage_events, GDScriptLoadEventScope::INTERFACE);
+#endif
 	if (p_source == nullptr && parser->has_class(p_class)) {
 		p_source = p_class;
 	}
@@ -1356,6 +1369,9 @@ void GDScriptAnalyzer::resolve_class_interface(GDScriptParser::ClassNode *p_clas
 }
 
 void GDScriptAnalyzer::resolve_class_body(GDScriptParser::ClassNode *p_class, const GDScriptParser::Node *p_source) {
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEventScope event_scope(p_class->stage_events, GDScriptLoadEventScope::BODY);
+#endif
 	if (p_source == nullptr && parser->has_class(p_class)) {
 		p_source = p_class;
 	}
@@ -1792,7 +1808,7 @@ void GDScriptAnalyzer::resolve_function_signature(GDScriptParser::FunctionNode *
 			default_value_count++;
 #endif // TOOLS_ENABLED
 
-			if (p_function->parameters[i]->initializer->is_constant) {
+			if (p_function->parameters[i]->initializer->has_folded_value()) {
 				p_function->default_arg_values.push_back(p_function->parameters[i]->initializer->reduced_value);
 			} else {
 				p_function->default_arg_values.push_back(Variant()); // Prevent shift.
@@ -2610,6 +2626,22 @@ void GDScriptAnalyzer::resolve_return(GDScriptParser::ReturnNode *p_return) {
 }
 
 void GDScriptAnalyzer::reduce_expression(GDScriptParser::ExpressionNode *p_expression, bool p_is_root) {
+#ifdef TOOLS_ENABLED
+	if (p_expression && GDScriptLoadEventScope::in_worker()) {
+		GDScriptParser::ExpressionNode *parent = parent_expression;
+		parent_expression = p_expression;
+		reduce_expression_value(p_expression, p_is_root);
+		parent_expression = parent;
+		if (parent) {
+			parent->reads_scene_constant |= p_expression->reads_scene_constant;
+		}
+		return;
+	}
+#endif
+	reduce_expression_value(p_expression, p_is_root);
+}
+
+void GDScriptAnalyzer::reduce_expression_value(GDScriptParser::ExpressionNode *p_expression, bool p_is_root) {
 	// This one makes some magic happen.
 
 	if (p_expression == nullptr) {
@@ -4057,6 +4089,9 @@ void GDScriptAnalyzer::reduce_identifier_from_base(GDScriptParser::IdentifierNod
 	} else {
 		base = *p_base;
 	}
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEventScope::IgnoreSceneType lookup_scope(base.scene_autoload);
+#endif
 
 	StringName name = p_identifier->name;
 
@@ -4420,6 +4455,12 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 			found_source = true;
 			break;
 		case GDScriptParser::IdentifierNode::LOCAL_CONSTANT:
+#ifdef TOOLS_ENABLED
+			if (p_identifier->constant_source->initializer->reads_scene_constant) {
+				p_identifier->reads_scene_constant = true;
+			}
+#endif
+			[[fallthrough]];
 		case GDScriptParser::IdentifierNode::MEMBER_CONSTANT:
 			p_identifier->set_datatype(p_identifier->constant_source->get_datatype());
 			p_identifier->is_constant = true;
@@ -4522,8 +4563,14 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 				case GDScriptParser::IdentifierNode::LOCAL_ITERATOR:
 				case GDScriptParser::IdentifierNode::LOCAL_BIND:
 					break; // Need to capture.
-				case GDScriptParser::IdentifierNode::UNDEFINED_SOURCE: // A global.
 				case GDScriptParser::IdentifierNode::LOCAL_CONSTANT:
+#ifdef TOOLS_ENABLED
+					if (p_identifier->reads_scene_constant) {
+						break;
+					}
+#endif
+					[[fallthrough]];
+				case GDScriptParser::IdentifierNode::UNDEFINED_SOURCE: // A global.
 				case GDScriptParser::IdentifierNode::MEMBER_VARIABLE:
 				case GDScriptParser::IdentifierNode::MEMBER_CONSTANT:
 				case GDScriptParser::IdentifierNode::MEMBER_FUNCTION:
@@ -4585,29 +4632,21 @@ void GDScriptAnalyzer::reduce_identifier(GDScriptParser::IdentifierNode *p_ident
 			result.kind = GDScriptParser::DataType::NATIVE;
 			result.builtin_type = Variant::OBJECT;
 			result.native_type = SNAME("Node");
-			if (ResourceLoader::get_resource_type(autoload.path) == "GDScript") {
-				Ref<GDScriptParserRef> single_parser = parser->get_depended_parser_for(autoload.path);
+			bool scene;
+			const String script_path = get_autoload_script_path(autoload, scene);
+#ifdef TOOLS_ENABLED
+			// Type information from the editor does not load the scene in the game.
+			GDScriptLoadEventScope::IgnoreSceneType lookup_scope(scene);
+#endif
+			if (!script_path.is_empty()) {
+				Ref<GDScriptParserRef> single_parser = parser->get_depended_parser_for(script_path);
 				if (single_parser.is_valid()) {
 					Error err = single_parser->raise_status(GDScriptParserRef::INHERITANCE_SOLVED);
 					if (err == OK) {
 						result = type_from_metatype(single_parser->get_parser()->head->get_datatype());
-					}
-				}
-			} else if (ResourceLoader::get_resource_type(autoload.path) == "PackedScene") {
-				if (GDScriptLanguage::get_singleton()->has_any_global_constant(name)) {
-					Variant constant = GDScriptLanguage::get_singleton()->get_any_global_constant(name);
-					Node *node = Object::cast_to<Node>(constant);
-					if (node != nullptr) {
-						Ref<GDScript> scr = node->get_script();
-						if (scr.is_valid()) {
-							Ref<GDScriptParserRef> single_parser = parser->get_depended_parser_for(scr->get_script_path());
-							if (single_parser.is_valid()) {
-								Error err = single_parser->raise_status(GDScriptParserRef::INHERITANCE_SOLVED);
-								if (err == OK) {
-									result = type_from_metatype(single_parser->get_parser()->head->get_datatype());
-								}
-							}
-						}
+#ifdef TOOLS_ENABLED
+						result.scene_autoload = scene && GDScriptLoadEventScope::in_worker();
+#endif
 					}
 				}
 			}
@@ -4768,6 +4807,11 @@ void GDScriptAnalyzer::reduce_preload(GDScriptParser::PreloadNode *p_preload) {
 				if (err == ERR_BUSY) {
 					p_preload->resource = ResourceLoader::ensure_resource_ref_override_for_outer_load(p_preload->resolved_path, res_type);
 				}
+#ifdef TOOLS_ENABLED
+				if (GDScriptLoadEventScope::is_recording() && p_preload->resource.is_valid()) {
+					GDScriptLoadEventScope::record({ ResourceUID::ensure_path(p_preload->resolved_path), p_preload->resource->get_class_name(), String() });
+				}
+#endif
 				if (p_preload->resource.is_null()) {
 					push_error(vformat(R"(Could not preload resource file "%s".)", p_preload->resolved_path), p_preload->path);
 				}
@@ -4803,6 +4847,11 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 		reduce_expression(p_subscript->base);
 	}
 
+#ifdef TOOLS_ENABLED
+	if (p_subscript->base->reads_scene_constant) {
+		p_subscript->reads_scene_constant = true;
+	}
+#endif
 	GDScriptParser::DataType result_type;
 
 	if (p_subscript->is_attribute) {
@@ -4889,6 +4938,12 @@ void GDScriptAnalyzer::reduce_subscript(GDScriptParser::SubscriptNode *p_subscri
 					result_type = attr_type;
 					p_subscript->is_constant = p_subscript->attribute->is_constant;
 					p_subscript->reduced_value = p_subscript->attribute->reduced_value;
+#ifdef TOOLS_ENABLED
+					if (base_type.scene_autoload) {
+						result_type.scene_autoload = true;
+						p_subscript->reads_scene_constant |= p_subscript->is_constant;
+					}
+#endif
 				}
 			} else if (!base_type.is_meta_type || !base_type.is_constant) {
 				valid = base_type.kind != GDScriptParser::DataType::BUILTIN;
@@ -5891,6 +5946,9 @@ GDScriptParser::DataType GDScriptAnalyzer::type_from_property(const PropertyInfo
 }
 
 bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bool p_is_constructor, GDScriptParser::DataType p_base_type, const StringName &p_function, GDScriptParser::DataType &r_return_type, List<GDScriptParser::DataType> &r_par_types, int &r_default_arg_count, BitField<MethodFlags> &r_method_flags, StringName *r_native_class) {
+#ifdef TOOLS_ENABLED
+	GDScriptLoadEventScope::IgnoreSceneType lookup_scope(p_base_type.scene_autoload);
+#endif
 	r_method_flags = METHOD_FLAGS_DEFAULT;
 	r_default_arg_count = 0;
 	if (r_native_class) {
@@ -5996,6 +6054,11 @@ bool GDScriptAnalyzer::get_function_signature(GDScriptParser::Node *p_source, bo
 			r_method_flags.set_flag(METHOD_FLAG_VARARG);
 		}
 		r_return_type = p_is_constructor ? p_base_type : found_function->get_datatype();
+#ifdef TOOLS_ENABLED
+		if (p_base_type.scene_autoload) {
+			r_return_type.scene_autoload = p_base_type.scene_autoload;
+		}
+#endif
 		r_return_type.is_meta_type = false;
 		r_return_type.is_coroutine = found_function->is_coroutine;
 

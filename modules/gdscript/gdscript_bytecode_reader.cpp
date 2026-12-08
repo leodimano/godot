@@ -40,6 +40,7 @@
 #include "gdscript_compilation_context.h"
 
 #include "core/config/engine.h"
+#include "core/config/project_settings.h"
 #include "core/crypto/crypto_core.h"
 #include "core/io/file_access.h"
 #include "core/object/class_db.h"
@@ -47,6 +48,7 @@
 #include "core/variant/container_type_validate.h"
 
 thread_local GDScriptBytecodeReader::ReadContext *GDScriptBytecodeReader::initializing_context = nullptr;
+HashMap<String, Ref<GDScriptBytecodeReader::ReadContext>> GDScriptBytecodeReader::pending_graphs;
 Mutex GDScriptBytecodeReader::resource_mutex;
 HashMap<String, GDScriptBytecodeReader::LoadOwner> GDScriptBytecodeReader::resource_owners;
 
@@ -112,7 +114,7 @@ Variant GDScriptBytecodeReader::load_value(const GDScriptBytecodeView &p_value, 
 					r_context.valid = false;
 					return Variant();
 				}
-			} else if (r_context.current_script >= 0) {
+			} else if (r_context.current_script >= 0 && r_context.container_states[int(index)] != 2) {
 				r_context.container_dependencies.write[r_context.current_script].push_back(int(index));
 			}
 			return r_context.containers[int(index)];
@@ -164,18 +166,21 @@ Variant GDScriptBytecodeReader::load_value(const GDScriptBytecodeView &p_value, 
 		if (ClassDB::class_exists(name)) {
 			return Ref<GDScriptNativeClass>(memnew(GDScriptNativeClass(name)));
 		}
+		ERR_PRINT(vformat("Unknown GDScript native class '%s'.", name));
 	} else if (kind == "singleton") {
 		const StringName name = p_value["name"];
 		if (Engine::get_singleton()->has_singleton(name)) {
 			return Engine::get_singleton()->get_singleton_object(name);
 		}
+		ERR_PRINT(vformat("Unknown engine singleton '%s'.", name));
 	}
 	r_context.valid = false;
 	return Variant();
 }
 
 void GDScriptBytecodeReader::load_value_into(const GDScriptBytecodeView &p_value, Variant &r_value, ReadContext &r_context) {
-	if (p_value.get("kind", "") == "resource" && !r_context.resolving_resources) {
+	const String kind = p_value.get("kind", "");
+	if (kind == "resource" && !r_context.resolving_resources) {
 		r_value = Variant(static_cast<Object *>(nullptr));
 		r_context.resource_bindings.write[r_context.current_script].push_back({ &r_value, p_value });
 	} else {
@@ -184,19 +189,7 @@ void GDScriptBytecodeReader::load_value_into(const GDScriptBytecodeView &p_value
 }
 
 bool GDScriptBytecodeReader::resolve_script_values(int p_index, ReadContext &r_context) {
-	if (r_context.binding_states[p_index] == 2) {
-		return true;
-	}
-	if (r_context.binding_states[p_index] == 1) {
-		print_verbose(vformat("Bytecode resource constants reentered before completion: %s", r_context.scripts[p_index]->get_path()));
-		return false; // A resource constructor must not observe unfinished constants.
-	}
-	GDScriptBytecodeData::ResolveScope scope(r_context.resolve_depth);
-	if (!scope.allowed()) {
-		return false;
-	}
 	GDScriptBytecodeHydrationScope hydration_scope(r_context.profile, GDScriptBytecodeLoadProfile::SCRIPT_BINDINGS);
-	r_context.binding_states.write[p_index] = 1;
 	for (const ResourceBinding &binding : r_context.resource_bindings[p_index]) {
 		*binding.destination = load_value(binding.descriptor, r_context);
 		if (!r_context.valid) {
@@ -208,48 +201,164 @@ bool GDScriptBytecodeReader::resolve_script_values(int p_index, ReadContext &r_c
 			return false;
 		}
 	}
-	r_context.binding_states.write[p_index] = 2;
 	return true;
 }
 
-bool GDScriptBytecodeReader::initialize_until(int p_position, ReadContext &r_context) {
-	while (r_context.next_initializer <= p_position) {
-		const int index = r_context.initializers[r_context.next_initializer++];
-		if (r_context.reused[index]) {
+void GDScriptBytecodeReader::ReadContext::release_image() {
+	container_data = GDScriptBytecodeView();
+	container_states.clear();
+	containers.clear();
+	image.clear();
+}
+
+bool GDScriptBytecodeReader::bind_script(int p_index, ReadContext &r_context) {
+	// Keep preloaded resources alive until all constant slots have their references.
+	Vector<Ref<Resource>> preloads;
+	for (const LoadEvent &event : r_context.loads[p_index]) {
+		if (event.owner >= 0) {
+			r_context.dependencies.write[event.owner].insert(event.dependency);
 			continue;
 		}
-		for (int member = 0; member < r_context.scripts.size(); member++) {
-			if (r_context.outer_classes[member] == index && !resolve_script_values(member, r_context)) {
-				return false;
-			}
-		}
-		GDScriptCompilationContext::record_initialization_order(r_context.scripts[index].ptr());
-		GDScriptBytecodeHydrationScope hydration_scope(r_context.profile, GDScriptBytecodeLoadProfile::STATIC_INITIALIZERS);
-		if (r_context.scripts[index]->_static_init() != OK || !r_context.valid) {
+		Ref<Resource> resource = load_value(event.resource, r_context);
+		if (resource.is_null() || !r_context.valid) {
 			return false;
 		}
+		preloads.push_back(resource);
+	}
+	for (int member : r_context.members[p_index]) {
+		if (!resolve_script_values(member, r_context)) {
+			return false;
+		}
+	}
+	for (int member : r_context.members[p_index]) {
+		r_context.resource_bindings.write[member].clear();
+		r_context.container_dependencies.write[member].clear();
+	}
+	r_context.loads.write[p_index].clear();
+	if (r_context.image_users.erase(p_index) && r_context.image_users.is_empty()) {
+		r_context.release_image();
 	}
 	return true;
 }
 
-bool GDScriptBytecodeReader::prepare_resource_script(int p_index, ReadContext &r_context) {
-	if (!resolve_script_values(p_index, r_context)) {
-		return false;
+// As in source reload, load non-script preloads during analysis, finish the
+// script dependencies in cache order, then initialize the outer and its children.
+Error GDScriptBytecodeReader::prepare_resource_script(int p_index, ReadContext &r_context) {
+	switch (r_context.states[p_index]) {
+		case ScriptState::BINDING:
+		case ScriptState::READY:
+		case ScriptState::INITIALIZING:
+			return OK; // Source reload returns the same script on re-entry.
+		case ScriptState::PENDING:
+			break;
 	}
-	int last_initializer = -1;
-	for (Ref<GDScript> current = r_context.scripts[p_index]; current.is_valid(); current = current->base) {
-		int index = r_context.scripts.find(current);
-		if (index < 0 || !resolve_script_values(index, r_context)) {
-			return false;
-		}
-		index = r_context.outer_classes[index];
-		for (int position = 0; position < r_context.initializers.size(); position++) {
-			if (int(r_context.initializers[position]) == index) {
-				last_initializer = MAX(last_initializer, position);
+	GDScriptBytecodeData::ResolveScope scope(r_context.resolve_depth);
+	if (!scope.allowed()) {
+		return ERR_INVALID_DATA;
+	}
+	// Main registers autoload slots. Only resolve the globals of this script,
+	// before any preload or initializer can re-enter it.
+	GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	for (int member : r_context.members[p_index]) {
+		for (const GlobalBinding &binding : r_context.global_bindings[member]) {
+			GDScriptFunction *function = binding.function;
+			const StringName &name = binding.name;
+			if (function->code[binding.ip] == GDScriptFunction::OPCODE_STORE_GLOBAL) {
+				const ProjectSettings::AutoloadInfo *autoload = ProjectSettings::get_singleton()->get_autoload_list().getptr(name);
+				const int *slot = language->get_global_map().getptr(name);
+				if (autoload && autoload->is_singleton && slot) {
+					function->code.write[binding.ip + 2] = *slot;
+					function->_code_ptr = function->code.ptr();
+					continue;
+				}
+			} else if (language->get_named_globals_map().has(name)) {
+				continue;
 			}
+			ERR_PRINT(vformat("Unknown GDScript global '%s' in precompiled function '%s'.", name, function->name));
+			return ERR_COMPILATION_FAILED;
 		}
 	}
-	return initialize_until(last_initializer, r_context);
+	for (int member : r_context.members[p_index]) {
+		r_context.global_bindings.write[member].clear();
+	}
+	r_context.states.write[p_index] = ScriptState::BINDING;
+	if (!bind_script(p_index, r_context)) {
+		r_context.states.write[p_index] = ScriptState::PENDING;
+		return ERR_INVALID_DATA;
+	}
+	for (int member : r_context.members[p_index]) {
+		r_context.scripts[member]->valid = true;
+	}
+	r_context.states.write[p_index] = ScriptState::INITIALIZING;
+	// Source takes a snapshot before finishing dependencies. Compiling a peer
+	// can add dependencies to a different owner, including one in this cycle.
+	const HashSet<int> dependencies(r_context.dependencies[p_index]);
+	Error dependency_error = OK;
+	for (int dependency : dependencies) {
+		const Error error = request_script(dependency, r_context);
+		if (error != OK) {
+			dependency_error = error == ERR_CANT_CREATE ? ERR_COMPILATION_FAILED : error;
+		}
+	}
+	if (dependency_error != OK) {
+		r_context.states.write[p_index] = ScriptState::PENDING;
+		for (int member : r_context.members[p_index]) {
+			r_context.scripts[member]->valid = false;
+		}
+		return dependency_error;
+	}
+	GDScriptBytecodeHydrationScope hydration_scope(r_context.profile, GDScriptBytecodeLoadProfile::STATIC_INITIALIZERS);
+	const Ref<GDScript> &script = r_context.scripts[p_index];
+	const Error init_error = script->_static_init();
+	if (init_error != OK) {
+		ERR_PRINT(vformat("Static initialization failed for precompiled GDScript '%s'.", script->path));
+	}
+	r_context.states.write[p_index] = ScriptState::READY;
+	r_context.pending_roots--;
+	if (r_context.cache_resources) {
+		r_context.completed.push_back(p_index);
+	}
+	return init_error;
+}
+
+Error GDScriptBytecodeReader::request_script(int p_index, ReadContext &r_context) {
+	// A failed load() in user code reports its error to that call only.
+	const bool previous_valid = r_context.valid;
+	r_context.valid = true;
+	const Error error = prepare_resource_script(p_index, r_context);
+	r_context.valid = previous_valid;
+	return error;
+}
+
+Ref<GDScript> GDScriptBytecodeReader::load_root(int p_root, ReadContext &r_context, GDScriptBytecodeLoadProfile &r_profile) {
+	r_profile.phase(GDScriptBytecodeLoadProfile::CONTAINERS);
+	r_context.profile = &r_profile;
+	r_context.previous = initializing_context;
+	initializing_context = &r_context;
+	const Error error = request_script(p_root, r_context);
+	initializing_context = r_context.previous;
+	r_context.previous = nullptr;
+	r_context.profile = nullptr;
+	r_profile.phase(GDScriptBytecodeLoadProfile::PUBLISH);
+	for (int index : r_context.completed) {
+		const Ref<GDScript> &script = r_context.scripts[index];
+		script->set_path(script->path);
+		GDScriptCache::add_compiled_script(script);
+		if (script->retain_static_data) {
+			GDScriptCache::add_static_script(script);
+		}
+	}
+	r_context.completed.clear();
+	if (error == OK || error == ERR_CANT_CREATE) {
+		r_profile.complete();
+		return r_context.scripts[p_root];
+	}
+	// Source ResourceLoader returns an invalid script for a compiler error.
+	return error == ERR_COMPILATION_FAILED && r_context.logical_request ? r_context.scripts[p_root] : Ref<GDScript>();
+}
+
+void GDScriptBytecodeReader::clear_cache() {
+	pending_graphs.clear();
 }
 
 ContainerType GDScriptBytecodeReader::load_container_type(const GDScriptBytecodeView &p_data, ReadContext &r_context) {
@@ -298,15 +407,6 @@ bool GDScriptBytecodeReader::create_containers(const GDScriptBytecodeView &p_dat
 	return true;
 }
 
-bool GDScriptBytecodeReader::fill_containers(const GDScriptBytecodeView &p_data, const Vector<int> &p_order, ReadContext &r_context) {
-	for (int index : p_order) {
-		if (!fill_container(index, r_context)) {
-			return false;
-		}
-	}
-	return true;
-}
-
 bool GDScriptBytecodeReader::fill_container(int p_index, ReadContext &r_context) {
 	if (r_context.container_states[p_index] == 2) {
 		return true;
@@ -335,6 +435,8 @@ bool GDScriptBytecodeReader::fill_container(int p_index, ReadContext &r_context)
 			for (const GDScriptBytecodeView &encoded : values) {
 				const Variant value = load_value(encoded, r_context);
 				if (!r_context.valid || !element_validator.test_validate(value)) {
+					array.clear();
+					r_context.container_states.write[p_index] = 0;
 					return false;
 				}
 				array.push_back(value);
@@ -353,6 +455,8 @@ bool GDScriptBytecodeReader::fill_container(int p_index, ReadContext &r_context)
 				const Variant key_value = load_value(values[entry], r_context);
 				const Variant value = load_value(values[entry + 1], r_context);
 				if (!r_context.valid || !key_validator.test_validate(key_value) || !element_validator.test_validate(value) || dictionary.has(key_value)) {
+					dictionary.clear();
+					r_context.container_states.write[p_index] = 0;
 					return false;
 				}
 				// Children are complete before hashing a container used as a key.
@@ -495,11 +599,21 @@ GDScriptFunction *GDScriptBytecodeReader::load_function(GDScript *p_script, cons
 		r_context.valid = false;
 		return nullptr;
 	}
-	const Vector<int> code = p_data["code"];
+	Vector<int> code = p_data["code"];
 	const Vector<int> default_arguments = p_data["default_arguments"];
-	if (!GDScriptBytecodeInstructions::validate_layout(code, int(instruction_args_size), default_arguments)) {
+	Vector<int> global_instructions;
+	if (!GDScriptBytecodeInstructions::validate_layout(code, int(instruction_args_size), default_arguments, &global_instructions)) {
 		r_context.valid = false;
 		return nullptr;
+	}
+	const GDScriptBytecodeView names = p_data["global_names"];
+	for (int ip : global_instructions) {
+		const GDScriptBytecodeView operand = names[code[ip + 2]];
+		if (operand.get_type() != Variant::STRING_NAME) {
+			r_context.valid = false;
+			ERR_PRINT("Invalid global name index in precompiled GDScript.");
+			return nullptr;
+		}
 	}
 	// On failure return the partial function with an invalid context. Its owner must
 	// retain it until script rollback clears the member map: named lambdas can have
@@ -523,6 +637,9 @@ GDScriptFunction *GDScriptBytecodeReader::load_function(GDScript *p_script, cons
 	function->method_info = load_method_info(p_data["method_info"], r_context);
 	load_value_into(p_data["rpc_config"], function->rpc_config, r_context);
 	function->code = code;
+	for (int ip : global_instructions) {
+		r_context.global_bindings.write[r_context.current_script].push_back({ function, ip, names[code[ip + 2]] });
+	}
 	const GDScriptBytecodeView cache_count = p_data["operator_cache_count"];
 	if (cache_count.get_type() != Variant::INT || int64_t(cache_count) < 0 || int64_t(cache_count) > function->code.size() / 6) {
 		r_context.valid = false;
@@ -542,7 +659,6 @@ GDScriptFunction *GDScriptBytecodeReader::load_function(GDScript *p_script, cons
 		return function;
 	}
 	link_scope.phase(GDScriptBytecodeLoadProfile::FUNCTION_METADATA);
-	const GDScriptBytecodeView names = p_data["global_names"];
 	for (int i = 0; i < names.size(); i++) {
 		function->global_names.push_back(names[i]);
 	}
@@ -825,23 +941,19 @@ Ref<GDScript> GDScriptBytecodeReader::load_resource(const String &p_path, const 
 	// thread. Do not publish the entire graph globally before initialization.
 	for (ReadContext *context = initializing_context; context; context = context->previous) {
 		if (context->bundle == p_path) {
-			for (int index = 0; index < context->scripts.size(); index++) {
-				const Ref<GDScript> &script = context->scripts[index];
-				if (!script->_owner && script->path == p_original_path) {
-					if (context->resource_load_depth > 0 && !prepare_resource_script(index, *context)) {
-						print_verbose(vformat("Bytecode resource script preparation failed: %s", p_original_path));
-						context->valid = false;
-						return Ref<GDScript>();
-					}
-					return script;
-				}
+			const int *index = context->roots.getptr(p_original_path);
+			if (!index) {
+				return Ref<GDScript>();
 			}
+			const Error error = request_script(*index, *context);
+			return error == OK || error == ERR_COMPILATION_FAILED || error == ERR_CANT_CREATE ? context->scripts[*index] : Ref<GDScript>();
 		}
 	}
 	const Ref<ResourceLoader::LoadToken> token = ResourceLoader::_get_current_load_token();
 	const Thread::ID thread = Thread::get_caller_id();
 	while (true) {
 		Ref<ResourceLoader::LoadToken> wait_for;
+		String wait_path;
 		bool owns_load = false;
 		bool was_affine = false;
 		{
@@ -855,6 +967,7 @@ Ref<GDScript> GDScriptBytecodeReader::load_resource(const String &p_path, const 
 					if (wait_for.is_null()) {
 						return Ref<GDScript>(); // Explicit inspection has no native load task to await.
 					}
+					wait_path = owner.key;
 					break;
 				}
 			}
@@ -876,8 +989,12 @@ Ref<GDScript> GDScriptBytecodeReader::load_resource(const String &p_path, const 
 			}
 			return result;
 		}
-		Error error = OK;
-		if (ResourceLoader::_load_complete(*wait_for.ptr(), &error).is_null() || error != OK) {
+		// An unregistered task can return from the wait while it still owns the
+		// path. Retry only after that owner leaves, regardless of its result.
+		ResourceLoader::_load_complete(*wait_for.ptr(), nullptr);
+		MutexLock lock(resource_mutex);
+		const LoadOwner *owner = resource_owners.getptr(wait_path);
+		if (owner && owner->token == wait_for) {
 			return Ref<GDScript>();
 		}
 	}
@@ -889,6 +1006,20 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 	if (GDScriptCompilationContext::is_compile_only()) {
 		return Ref<GDScript>();
 	}
+	// Reuse the same decoded generation and constant identities for later loads.
+	// The owner transaction serializes access to the pending graph.
+	if (p_cache_resources && pending_graphs.has(p_path)) {
+		Ref<ReadContext> graph = pending_graphs[p_path];
+		const int *root = graph->roots.getptr(p_original_path);
+		if (!root) {
+			return Ref<GDScript>();
+		}
+		Ref<GDScript> script = load_root(*root, *graph.ptr(), profile);
+		if (graph->pending_roots == 0) {
+			pending_graphs.erase(p_path);
+		}
+		return script;
+	}
 	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
 	if (file.is_null()) {
 		return Ref<GDScript>();
@@ -899,15 +1030,6 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 	if (GDScriptBytecodeEnvelope::read(file, bytes) != OK) {
 		return Ref<GDScript>();
 	}
-	profile.phase(GDScriptBytecodeLoadProfile::DECODE);
-	GDScriptBytecodeImage image;
-	if (image.open(bytes) != OK) {
-		return Ref<GDScript>();
-	}
-	const GDScriptBytecodeView data = image.root();
-	if (data.get_type() != Variant::DICTIONARY) {
-		return Ref<GDScript>();
-	}
 	String digest;
 	profile.phase(GDScriptBytecodeLoadProfile::HASH);
 	if (p_cache_resources) {
@@ -916,6 +1038,28 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 			return Ref<GDScript>();
 		}
 		digest = String::hex_encode_buffer(hash, 32);
+
+		// A concurrent request may already have completed this logical path.
+		Ref<Resource> cached = ResourceCache::get_ref(p_original_path);
+		if (cached.is_valid()) {
+			Ref<GDScript> script = cached;
+			if (script.is_null() || script->compiled_bundle != p_path || script->compiled_bundle_digest != digest) {
+				return Ref<GDScript>();
+			}
+			profile.complete(true);
+			return script;
+		}
+	}
+	profile.phase(GDScriptBytecodeLoadProfile::DECODE);
+	Ref<ReadContext> graph;
+	graph.instantiate();
+	ReadContext &context = *graph.ptr();
+	if (context.image.open(bytes) != OK) {
+		return Ref<GDScript>();
+	}
+	const GDScriptBytecodeView data = context.image.root();
+	if (data.get_type() != Variant::DICTIONARY) {
+		return Ref<GDScript>();
 	}
 	profile.phase(GDScriptBytecodeLoadProfile::VALIDATE);
 #ifdef DEBUG_ENABLED
@@ -930,7 +1074,7 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 	const bool compatible = String(data["abi"]) == GDScriptBytecodeFormat::SCHEMA_ID &&
 			String(data["vm_source_sha256"]) == GDSCRIPT_BYTECODE_VM_SOURCE_SHA256 &&
 			int64_t(data["real_size"]) == sizeof(real_t) && bool(data["debug"]) == debug;
-	ERR_FAIL_COND_V_MSG(!compatible, Ref<GDScript>(), vformat("Cannot load precompiled GDScript '%s': incompatible bytecode. Use an editor and export template built from matching sources, with the same build profile and precision.", p_path));
+	ERR_FAIL_COND_V_MSG(!compatible, Ref<GDScript>(), vformat("Cannot load precompiled GDScript '%s': incompatible bytecode. Export again with an editor and template built from matching sources, with the same build profile and precision.", p_path));
 	// Resolve and verify each native signature once, before scripts or resources exist.
 	const GDScriptBytecodeView bindings = data["native_bindings"];
 	if (bindings.get_type() != Variant::ARRAY) {
@@ -966,18 +1110,6 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 	if (scripts.is_empty() || root < 0 || root >= scripts.size()) {
 		return Ref<GDScript>();
 	}
-	const GDScriptBytecodeView initializers = data["initializers"];
-	HashSet<int> initializer_ids;
-	for (const GDScriptBytecodeView &value : initializers) {
-		if (value.get_type() != Variant::INT) {
-			return Ref<GDScript>();
-		}
-		const int index = value;
-		if (index < 0 || index >= scripts.size() || initializer_ids.has(index)) {
-			return Ref<GDScript>();
-		}
-		initializer_ids.insert(index);
-	}
 	// Reject invalid base links before allocating objects or establishing strong references.
 	for (int index = 0; index < scripts.size(); index++) {
 		int current = index;
@@ -1003,7 +1135,9 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 		owners.write[index] = owner;
 	}
 	HashSet<int> owned_classes;
-	HashSet<int> required_initializers;
+	context.loads.resize(scripts.size());
+	context.members.resize(scripts.size());
+	context.dependencies.resize(scripts.size());
 	for (int index = 0; index < scripts.size(); index++) {
 		int outer = index;
 		int depth = 0;
@@ -1015,9 +1149,29 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 		}
 		outer_classes.write[index] = outer;
 		const GDScriptBytecodeView script_data = scripts[index];
-		const GDScriptBytecodeView initializer = script_data["static_initializer"];
-		if (!initializer.is_empty()) {
-			required_initializers.insert(outer);
+		context.members.write[outer].push_back(index);
+		const GDScriptBytecodeView loads = script_data["loads"];
+		ERR_FAIL_COND_V_MSG(loads.get_type() != Variant::ARRAY, Ref<GDScript>(), "Precompiled GDScript requires a loads array for each script.");
+		if (owners[index] != -1 && !loads.is_empty()) {
+			return Ref<GDScript>(); // Source reload records events on the outer script.
+		}
+		for (const GDScriptBytecodeView &event : loads) {
+			if (event.get_type() == Variant::ARRAY && event.size() == 2) {
+				for (const GDScriptBytecodeView &id : event) {
+					if (id.get_type() != Variant::INT || int64_t(id) < 0 || int64_t(id) >= scripts.size() || owners[int(id)] != -1) {
+						return Ref<GDScript>();
+					}
+				}
+				context.loads.write[index].push_back({ int(event[0]), int(event[1]), GDScriptBytecodeView() });
+			} else if (event.get_type() != Variant::DICTIONARY || event.get("kind", "") != "resource" ||
+					event["path"].get_type() != Variant::STRING || event["class"].get_type() != Variant::STRING_NAME ||
+					!String(event["path"]).begins_with("res://") || String(event["path"]).simplify_path() != String(event["path"]) ||
+					!ClassDB::is_parent_class(event["class"], SNAME("Resource"))) {
+				return Ref<GDScript>();
+			} else {
+				context.loads.write[index].push_back({ -1, -1, event });
+				context.image_users.insert(index);
+			}
 		}
 		const GDScriptBytecodeView subclasses = script_data["subclasses"];
 		const GDScriptBytecodeView constants = script_data["constants"];
@@ -1035,24 +1189,20 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 			owned_classes.insert(child);
 		}
 	}
-	if (required_initializers.size() != initializer_ids.size()) {
-		return Ref<GDScript>();
-	}
 	for (int index = 0; index < scripts.size(); index++) {
-		if (required_initializers.has(index) != initializer_ids.has(index) || (owners[index] >= 0) != owned_classes.has(index)) {
+		if ((owners[index] >= 0) != owned_classes.has(index)) {
 			return Ref<GDScript>();
 		}
 	}
-	HashSet<String> paths;
 	int requested_root = -1;
 	for (int index = 0; index < scripts.size(); index++) {
 		const GDScriptBytecodeView script_data = scripts[index];
 		const String path = script_data["path"];
-		if (!p_original_path.is_empty() && owners[index] == -1) {
-			if (!path.begins_with("res://") || paths.has(path)) {
+		if (owners[index] == -1) {
+			if ((!p_original_path.is_empty() && !path.begins_with("res://")) || context.roots.has(path)) {
 				return Ref<GDScript>();
 			}
-			paths.insert(path);
+			context.roots.insert(path, index);
 			if (path == p_original_path) {
 				requested_root = index;
 			}
@@ -1065,118 +1215,52 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 		root = requested_root;
 	}
 	profile.phase(GDScriptBytecodeLoadProfile::ALLOCATE);
-	ReadContext context;
 	context.native_bindings = native_bindings;
 	context.profile = &profile;
 	context.bundle = p_path;
 	context.container_data = containers;
-	context.initializers = initializers;
-	context.outer_classes = outer_classes;
+	context.states.resize(scripts.size());
+	context.states.fill(ScriptState::PENDING);
+	context.pending_roots = context.roots.size();
+	context.cache_resources = p_cache_resources;
+	context.logical_request = !p_original_path.is_empty();
 	context.container_states.resize(containers.size());
 	context.container_states.fill(0);
-	context.binding_states.resize(scripts.size());
-	context.binding_states.fill(0);
 	context.resource_bindings.resize(scripts.size());
+	context.global_bindings.resize(scripts.size());
 	context.container_dependencies.resize(scripts.size());
 	for (int index = 0; index < scripts.size(); index++) {
+		if (p_cache_resources && owners[index] == -1 && ResourceCache::has(scripts[index]["path"])) {
+			return Ref<GDScript>(); // A new bundle cannot replace an existing generation.
+		}
 		Ref<GDScript> script;
-		const GDScriptBytecodeView script_data = scripts[index];
-		if (p_cache_resources && owners[index] == -1) {
-			const Ref<Resource> existing = ResourceCache::get_ref(script_data["path"]);
-			if (existing.is_valid()) {
-				script = existing;
-				if (script.is_null() || !script->valid || script->compiled_bundle != p_path || script->compiled_bundle_digest != digest) {
-					return Ref<GDScript>();
-				}
-			}
-		}
-		context.reused.push_back(script.is_valid());
-		if (script.is_null()) {
-			script.instantiate();
-		}
+		script.instantiate();
+		script->compiled_bundle = p_path;
+		script->compiled_bundle_digest = digest;
 		context.scripts.push_back(script);
 	}
-	// Nested classes share a resource path with their owner. Reuse them through
-	// the cached owner's tree, never by looking that shared path up independently.
-	for (int index = 0; index < scripts.size(); index++) {
-		const int outer = outer_classes[index];
-		if (owners[index] < 0 || !context.reused[outer]) {
-			continue;
-		}
-		Vector<StringName> names;
-		for (int current = index; owners[current] != -1; current = owners[current]) {
-			const GDScriptBytecodeView script_data = scripts[current];
-			names.push_back(script_data["local_name"]);
-		}
-		Ref<GDScript> script = context.scripts[outer];
-		for (int current = names.size() - 1; current >= 0; current--) {
-			const Ref<GDScript> *child = script->subclasses.getptr(names[current]);
-			if (!child || child->is_null()) {
-				return Ref<GDScript>();
-			}
-			script = *child;
-		}
-		if (!script->valid || script->compiled_bundle != p_path || script->compiled_bundle_digest != digest) {
-			return Ref<GDScript>();
-		}
-		context.scripts.write[index] = script;
-		context.reused.write[index] = true;
-	}
-	// A bundle is published atomically and the script cache retains every outer
-	// class. Reuse the entire graph, including constant identities, or fail closed.
-	int reused_count = 0;
-	for (bool reused : context.reused) {
-		reused_count += reused ? 1 : 0;
-	}
-	if (reused_count) {
-		if (reused_count == context.scripts.size()) {
-			profile.complete(true);
-		}
-		return reused_count == context.scripts.size() ? context.scripts[root] : Ref<GDScript>();
-	}
 	context.valid = create_containers(containers, context);
+	// Empty containers have no resources to load. Finish them while linking.
+	for (int index = 0; index < containers.size() && context.valid; index++) {
+		if (containers[index]["values"].is_empty()) {
+			context.valid = fill_container(index, context);
+		}
+	}
 	profile.phase(GDScriptBytecodeLoadProfile::LINK);
 	for (int index = 0; index < scripts.size() && context.valid; index++) {
 		context.current_script = index;
-		if (!context.reused[index] && !load_script(context.scripts[index].ptr(), scripts[index], context)) {
+		if (!load_script(context.scripts[index].ptr(), scripts[index], context)) {
 			context.valid = false;
 			break;
 		}
 	}
-	profile.phase(GDScriptBytecodeLoadProfile::INITIALIZE);
-	if (context.valid) {
-		for (int index = 0; index < context.scripts.size(); index++) {
-			if (!context.reused[index]) {
-				context.scripts[index]->valid = true;
-				context.scripts[index]->_static_default_init();
-			}
-		}
-		context.previous = initializing_context;
-		initializing_context = &context;
-		context.resolving_resources = true;
-		profile.phase(GDScriptBytecodeLoadProfile::CONTAINERS);
-		context.valid = fill_containers(containers, container_order, context);
-		for (int index = 0; index < scripts.size() && context.valid; index++) {
-			context.valid = resolve_script_values(index, context);
-		}
-		profile.phase(GDScriptBytecodeLoadProfile::INITIALIZE);
-		if (context.valid) {
-			context.valid = initialize_until(initializers.size() - 1, context);
-		}
-		initializing_context = context.previous;
-	}
 	if (!context.valid) {
 		// Rejection must not register partially hydrated classes as live orphans.
 		for (int index = 0; index < context.scripts.size(); index++) {
-			if (!context.reused[index]) {
-				context.scripts[index]->_owner = nullptr;
-				context.scripts[index]->subclasses.clear();
-			}
+			context.scripts[index]->_owner = nullptr;
+			context.scripts[index]->subclasses.clear();
 		}
 		for (int index = 0; index < context.scripts.size(); index++) {
-			if (context.reused[index]) {
-				continue;
-			}
 			const Ref<GDScript> &script = context.scripts[index];
 			script->valid = false;
 			script->clear();
@@ -1185,31 +1269,23 @@ Ref<GDScript> GDScriptBytecodeReader::load_graph(const String &p_path, const Str
 		}
 		return Ref<GDScript>();
 	}
-	// Match source retention for scripts without @static_unload, but only after
-	// validation and initialization. Isolated inspection loads do not replace
-	// another live generation's process-wide static cache entry.
-	profile.phase(GDScriptBytecodeLoadProfile::PUBLISH);
-	if (p_cache_resources) {
-		for (int index = 0; index < context.scripts.size(); index++) {
-			if (context.reused[index]) {
-				continue;
-			}
-			const Ref<GDScript> &script = context.scripts[index];
-			script->compiled_bundle = p_path;
-			script->compiled_bundle_digest = digest;
-			if (script->_owner) {
-				continue;
-			}
-			// Publish the whole validated graph before another bundle load can begin.
-			script->set_path(script->path);
-			// Match source loading's strong outer-class lifetime. Inner classes only
-			// hold a non-owning owner pointer, and must not outlive a cached owner.
-			GDScriptCache::add_compiled_script(script);
-			if (script->retain_static_data) {
-				GDScriptCache::add_static_script(script);
-			}
+	for (const Ref<GDScript> &script : context.scripts) {
+		// Allocate typed defaults once, before any cycle peer can write them.
+		script->_static_default_init();
+	}
+	for (int index = 0; index < scripts.size(); index++) {
+		if (!context.resource_bindings[index].is_empty() || !context.container_dependencies[index].is_empty()) {
+			context.image_users.insert(outer_classes[index]);
 		}
 	}
-	profile.complete();
-	return context.scripts[root];
+	if (context.image_users.is_empty()) {
+		context.release_image();
+	}
+	context.native_bindings.clear();
+	context.resolving_resources = true;
+	Ref<GDScript> result = load_root(outer_classes[root], context, profile);
+	if (p_cache_resources && context.pending_roots > 0) {
+		pending_graphs.insert(p_path, graph);
+	}
+	return result.is_valid() ? context.scripts[root] : Ref<GDScript>();
 }

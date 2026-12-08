@@ -110,6 +110,54 @@ static func tick() -> int:
 	CHECK(DirAccess::remove_absolute(source_path) == OK);
 }
 
+TEST_CASE("[GDScript][Bytecode] Ordinary editor compilation records no load events") {
+	GDScriptLoadEvents events;
+	Vector<GDScriptLoadEvents> stages;
+	const GDScriptLoadEvent preload{ "res://existing.tres", SNAME("Resource"), String() };
+	const GDScriptLoadEvents cached{ preload };
+	{
+		GDScriptLoadEventScope scope(events, false);
+		CHECK_FALSE(GDScriptLoadEventScope::is_recording());
+		GDScriptLoadEventScope::record(preload);
+		for (int stage = 0; stage < GDScriptLoadEventScope::STAGE_COUNT; stage++) {
+			GDScriptLoadEventScope stage_scope(stages, GDScriptLoadEventScope::Stage(stage));
+			CHECK_FALSE(GDScriptLoadEventScope::is_recording());
+			GDScriptLoadEventScope::include(cached);
+			GDScriptLoadEventScope::record(preload);
+		}
+	}
+	CHECK(stages.ptr() == nullptr);
+	CHECK(events.ptr() == nullptr);
+	GDScriptLanguage::get_singleton()->init();
+	const String base_path = TestUtils::get_temp_path("gdscript_writer_base.gd");
+	const String derived_path = TestUtils::get_temp_path("gdscript_writer_derived.gd");
+	const String image_path = TestUtils::get_temp_path("gdscript_writer_loads.gdbc");
+	{
+		Ref<FileAccess> base = FileAccess::open(base_path, FileAccess::WRITE);
+		Ref<FileAccess> derived = FileAccess::open(derived_path, FileAccess::WRITE);
+		REQUIRE(base.is_valid());
+		REQUIRE(derived.is_valid());
+		base->store_string("extends RefCounted\n");
+		derived->store_string("extends \"gdscript_writer_base.gd\"\n");
+	}
+	TypedArray<GDScript> roots;
+	Ref<GDScript> derived = ResourceLoader::load(derived_path);
+	REQUIRE(derived.is_valid());
+	REQUIRE(derived->is_valid());
+	roots.push_back(derived);
+	REQUIRE(GDScriptBytecodeWriter::save_scripts(roots, image_path) == OK);
+	GDScriptBytecodeImage image;
+	REQUIRE(image.open(FileAccess::get_file_as_bytes(image_path)) == OK);
+	const GDScriptBytecodeView scripts = image.root()["scripts"];
+	REQUIRE(scripts.size() == 2);
+	const GDScriptBytecodeView loads = scripts[0]["loads"];
+	REQUIRE(loads.get_type() == Variant::ARRAY);
+	CHECK(loads.is_empty());
+	CHECK(DirAccess::remove_absolute(base_path) == OK);
+	CHECK(DirAccess::remove_absolute(derived_path) == OK);
+	CHECK(DirAccess::remove_absolute(image_path) == OK);
+}
+
 TEST_CASE("[GDScript][Bytecode] Graph writer rejects uncompiled inputs and editor-only dependencies") {
 	const String output_path = TestUtils::get_temp_path("gdscript_rejected_writer.gdbc");
 	TypedArray<GDScript> scripts;

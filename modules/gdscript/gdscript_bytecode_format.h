@@ -36,9 +36,9 @@
 namespace GDScriptBytecodeFormat {
 
 // Metadata schema identity is separate from VM source and native API identity.
-// Version 2 uses pointer-independent metadata: code and indices are fixed-width,
-// while native bindings and runtime caches are reconstructed on the target.
-inline constexpr const char *SCHEMA_ID = "godot-gdscript-bytecode-v2";
+// Version 3 used an initializer list. Reserve 4 for the interim loads/scene_constant layout.
+// Version 5 requires per-script loads and emits scene reads as ordinary instructions.
+inline constexpr const char *SCHEMA_ID = "godot-gdscript-bytecode-v5";
 
 inline constexpr uint32_t IMAGE_MAGIC = 0x49424447; // GDBI, little endian.
 inline constexpr uint32_t IMAGE_VERSION = 3;

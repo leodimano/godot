@@ -159,6 +159,9 @@ GDScriptDataType GDScriptCompiler::_gdtype_from_datatype(const GDScriptParser::D
 				script = Ref<GDScript>(main_script);
 			} else {
 				Error err = OK;
+#ifdef TOOLS_ENABLED
+				GDScriptLoadEventScope::IgnoreSceneType lookup_scope(p_datatype.scene_autoload);
+#endif
 				script = GDScriptCache::get_shallow_script(p_datatype.script_path, err, p_owner->path);
 				if (err) {
 					_set_error(vformat(R"(Could not find script "%s": %s)", p_datatype.script_path, error_names[err]), nullptr);
@@ -253,10 +256,9 @@ static bool _can_use_validate_call(const MethodBind *p_method, const Vector<GDSc
 }
 
 GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &codegen, Error &r_error, const GDScriptParser::ExpressionNode *p_expression, bool p_root, bool p_initializer) {
-	if (p_expression->is_constant && !(p_expression->get_datatype().is_meta_type && p_expression->get_datatype().kind == GDScriptParser::DataType::CLASS)) {
+	if (p_expression->has_folded_value() && !(p_expression->get_datatype().is_meta_type && p_expression->get_datatype().kind == GDScriptParser::DataType::CLASS)) {
 		return codegen.add_constant(p_expression->reduced_value);
 	}
-
 	GDScriptCodeGenerator *gen = codegen.generator;
 
 	switch (p_expression->type) {
@@ -527,7 +529,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				}
 			}
 
-			return result;
+			return codegen.finish_constant_container(result);
 		} break;
 		case GDScriptParser::Node::DICTIONARY: {
 			const GDScriptParser::DictionaryNode *dn = static_cast<const GDScriptParser::DictionaryNode *>(p_expression);
@@ -577,7 +579,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				}
 			}
 
-			return result;
+			return codegen.finish_constant_container(result);
 		} break;
 		case GDScriptParser::Node::CAST: {
 			const GDScriptParser::CastNode *cn = static_cast<const GDScriptParser::CastNode *>(p_expression);
@@ -599,7 +601,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				result = _parse_expression(codegen, r_error, cn->operand);
 			}
 
-			return result;
+			return codegen.finish_constant_container(result);
 		} break;
 		case GDScriptParser::Node::CALL: {
 			const GDScriptParser::CallNode *call = static_cast<const GDScriptParser::CallNode *>(p_expression);
@@ -743,7 +745,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 					gen->pop_temporary();
 				}
 			}
-			return result;
+			return codegen.finish_constant_container(result);
 		} break;
 		case GDScriptParser::Node::GET_NODE: {
 			const GDScriptParser::GetNodeNode *get_node = static_cast<const GDScriptParser::GetNodeNode *>(p_expression);
@@ -822,7 +824,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 				name = subscript->attribute->name;
 				named = true;
 			} else {
-				if (subscript->index->is_constant && subscript->index->reduced_value.get_type() == Variant::STRING_NAME) {
+				if (subscript->index->has_folded_value() && subscript->index->reduced_value.get_type() == Variant::STRING_NAME) {
 					// Also, somehow, named (speed up anyway).
 					name = subscript->index->reduced_value;
 					named = true;
@@ -920,7 +922,7 @@ GDScriptCodeGenerator::Address GDScriptCompiler::_parse_expression(CodeGen &code
 					}
 				}
 			}
-			return result;
+			return codegen.finish_constant_container(result);
 		} break;
 		case GDScriptParser::Node::TERNARY_OPERATOR: {
 			// x IF a ELSE y operator with early out on failure.
@@ -2260,6 +2262,21 @@ Error GDScriptCompiler::_parse_block(CodeGen &codegen, const GDScriptParser::Sui
 					return ERR_PARSE_ERROR;
 				}
 
+#ifdef TOOLS_ENABLED
+				if (lc->initializer->reads_scene_constant) {
+					codegen.emitting_local_constant = true;
+					GDScriptCodeGenerator::Address value = _parse_expression(codegen, err, lc->initializer);
+					codegen.emitting_local_constant = false;
+					if (err != OK) {
+						return err;
+					}
+					gen->write_assign(codegen.locals[lc->identifier->name], value);
+					if (value.mode == GDScriptCodeGenerator::Address::TEMPORARY) {
+						gen->pop_temporary();
+					}
+					break;
+				}
+#endif
 				codegen.add_local_constant(lc->identifier->name, lc->initializer->reduced_value);
 			} break;
 			case GDScriptParser::Node::PASS:

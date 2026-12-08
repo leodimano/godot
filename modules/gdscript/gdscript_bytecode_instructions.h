@@ -35,5 +35,5 @@
 // Structural validation only: this does not establish operand types or trust.
 class GDScriptBytecodeInstructions {
 public:
-	static bool validate_layout(const Vector<int> &p_code, int p_instruction_args_size, const Vector<int> &p_default_arguments);
+	static bool validate_layout(const Vector<int> &p_code, int p_instruction_args_size, const Vector<int> &p_default_arguments, Vector<int> *r_global_instructions = nullptr);
 };

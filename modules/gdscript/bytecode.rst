@@ -27,6 +27,10 @@ Both Debug and Release use the normal export commands and packaging pipeline.
 
 Compilation runs in an isolated native MainLoop, not a SceneTree. Game autoloads,
 editor plugins and project static initializers are not executed by that worker.
+The worker registers the names of singleton autoloads before it loads a script.
+An autoload without the ``*`` prefix starts as a node and has no global name.
+For a scene singleton, the editor supplies the path of the root node's
+GDScript, if present. The worker uses that script to resolve member types.
 The worker checks that its source inputs match those selected by the export
 pipeline. Compilation or dependency errors fail the export; there is no fallback
 to source or token files.
@@ -52,15 +56,40 @@ unavailable in this configuration.
 Compatibility and current boundaries
 -------------------------------------
 
-* Instructions contain VM operations, not CPU machine code. Schema version 2
-  stores fixed-width instructions and indices, marshalled values, and symbolic
-  native bindings, not host pointers or native memory layouts. Runtime pointers,
-  stack storage and operator caches are created by the target. Loading requires
-  matching VM source identity, schema, real-number precision and build profile,
-  but not matching host and target pointer widths. Native classes and method
-  signatures are validated against the target. This feature is unreleased; no
-  backward-compatibility or migration contract is provided for development
-  artifacts. Re-export them with a matching editor and templates.
+* Schema version 5 stores VM instructions and indices as 32-bit words.
+  It stores values in the Variant format and native bindings by name.
+  The target creates the runtime pointers, stack and operator caches.
+  The VM source identity, schema, real-number precision and build profile
+  must match. The host and target can have different pointer sizes.
+  The loader checks native classes and method signatures on the target.
+  Schema 3 used a bundle-wide initializer list. An intermediate development
+  build also wrote version 3 for per-script load lists with scene operands.
+  Version 4 is reserved for that intermediate layout. Version 5 requires a
+  ``loads`` array for each script. Export older projects again with a matching
+  editor and templates.
+* In the image, the last operand of ``STORE_GLOBAL`` is an index into the
+  function's ``global_names`` array. The writer adds each global name at its
+  first use in instruction order. The loader checks the instruction layout, the
+  index and the name type. It replaces the index with the target slot for
+  that singleton autoload. The VM reads the slot when the instruction runs.
+  ``STORE_NAMED_GLOBAL`` uses the same array and keeps its name index.
+  The reader resolves names on the first request for the owning script.
+  An absent name makes that script invalid. Independent scripts still load.
+  If the name becomes available later, a dependency can bind the same script
+  object on a retry. This preserves references in the bundle. Source keeps
+  the script invalid until a reload.
+  If a dependency reports a static initializer call error, the loader returns
+  the dependent script as invalid. The source loader returns it as valid.
+  If two dependencies fail, the last error determines the result for the
+  dependent script. A missing preload gives null. An unknown global gives
+  an invalid script.
+  A custom loader that uses an autoload before startup registers its name
+  gets the same error as source. A main loop outside SceneTree does not
+  register autoloads. The reader never creates a global slot.
+  Both instructions read a global into a destination. A script can change a
+  member of an autoload but cannot assign a new value to the global name.
+  Engine singletons and native classes use name descriptors. Global GDScript
+  classes use script references. Constant values use the constant table.
 * The bundle includes the selected runtime script graph. Scene and resource
   references use ordinary logical script paths remapped to that bundle.
   Scripts loaded dynamically must also be included by the export preset.
@@ -70,8 +99,24 @@ Compatibility and current boundaries
 * Runtime graphs cannot depend on editor-only native APIs. Editor-only roots
   can be omitted only when no exported resource or runtime script needs them.
 * Constants preserve container sharing and types; mutable static state is
-  initialized freshly at runtime. Cache publication and resource dependency
-  completion apply to the whole graph, avoiding mixed generations.
+  initialized when a logical script is first loaded. The loader links one
+  generation of the graph and shares it across requests. Each request
+  completes the script's preloads and dependencies before its static initializer.
+  A cycle can refer to a script already being bound. A failed nested request
+  returns to the caller. A waiting thread can load its own script after the
+  other load ends. If the wait returns while the same task still owns the
+  bundle, the waiting request returns null. The loader checks the remaining
+  dependencies after a dependency fails. A static initializer error still
+  returns the compiled script. The graph releases the decoded image after it
+  binds the last resource or container descriptor. An unrequested root with a resource
+  constant can keep the image until shutdown.
+* In function code, a scene-dependent expression reads the member when it runs.
+  This includes default arguments. Reflection reports a null default when the
+  expression has no fixed value in the image. After the game replaces a
+  singleton's script, function code reads the new member. Source can keep
+  the old folded value. Class constants and member defaults can still use
+  a folded scene value. Enum values and annotations use the scene type
+  available to the worker.
 * File digests detect corruption, not authenticity. The reader performs
   structural validation but is not a sandbox or a complete verifier for
   hostile bytecode. Only load trusted compiler output. OTA transport,
@@ -88,7 +133,7 @@ including their toolchains, dependencies, production options and packaging.
 Record the exact tooling commits and container identities for each qualification
 run. A supported local build or upstream CI configuration is not a substitute.
 
-Windows x86_32 Debug/Release exports have passed the shared runtime fixture in
+Schema version 2 Windows x86_32 Debug/Release exports passed the shared runtime fixture in
 None and Zstandard modes using the official MinGW production configuration and
 a matching Windows x86_64 editor. The upstream string formatter is unchanged.
 Both Debug runs recorded zero source-pipeline entries; Release emitted no load

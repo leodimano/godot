@@ -30,12 +30,62 @@
 
 #include "gdscript_compilation_context.h"
 
-#include "gdscript.h"
-
 #include "core/os/os.h"
 
+#ifdef TOOLS_ENABLED
+SafeFlag GDScriptLoadEventScope::worker_active;
+thread_local GDScriptLoadEvents *GDScriptLoadEventScope::current = nullptr;
+
+GDScriptLoadEventScope::GDScriptLoadEventScope(GDScriptLoadEvents &r_events, bool p_propagate) :
+		propagate(p_propagate) {
+	if (in_worker()) {
+		enter(r_events);
+	}
+}
+
+GDScriptLoadEventScope::GDScriptLoadEventScope(Vector<GDScriptLoadEvents> &r_stages, Stage p_stage) {
+	if (in_worker()) {
+		if (r_stages.is_empty()) {
+			// A nested stage must not move an active event list.
+			r_stages.resize(STAGE_COUNT);
+		}
+		enter(r_stages.write[p_stage]);
+	}
+}
+
+void GDScriptLoadEventScope::enter(GDScriptLoadEvents &r_events) {
+	previous = current;
+	current = &r_events;
+	enabled = true;
+}
+
+GDScriptLoadEventScope::~GDScriptLoadEventScope() {
+	if (!enabled) {
+		return;
+	}
+	const GDScriptLoadEvents &result = *current;
+	current = previous;
+	if (propagate) {
+		include(result);
+	}
+}
+
+void GDScriptLoadEventScope::record(const GDScriptLoadEvent &p_event) {
+	if (current && !current->has(p_event)) {
+		current->push_back(p_event);
+	}
+}
+
+void GDScriptLoadEventScope::include(const GDScriptLoadEvents &p_events) {
+	if (current && current != &p_events) {
+		for (const GDScriptLoadEvent &event : p_events) {
+			record(event);
+		}
+	}
+}
+#endif
+
 SafeNumeric<uint64_t> GDScriptCompilationContext::source_pipeline_entries;
-SafeNumeric<uint64_t> GDScriptCompilationContext::initialization_sequence;
 
 bool GDScriptCompilationContext::is_compile_only() {
 #ifdef TOOLS_ENABLED
@@ -51,12 +101,6 @@ bool GDScriptCompilationContext::is_debug_compilation() {
 #else
 	return false;
 #endif
-}
-
-void GDScriptCompilationContext::record_initialization_order(GDScript *p_script) {
-	// finish_compiling() can complete cyclic dependencies first. Preserve its
-	// actual completion order, without executing game code in the exporter.
-	p_script->compilation_initialization_order = initialization_sequence.increment();
 }
 
 void GDScriptCompilationContext::record_source_pipeline_entry() {

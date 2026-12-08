@@ -22,6 +22,19 @@ Test results, measurements and limits are not in this file. They are in the
 
 ## [Unreleased]
 
+### Fixed
+
+#### GDScript
+
+- A precompiled export now supports scripts that use the global name of an autoload.
+- A precompiled export now runs a script's static initializer when the game first loads the script, as it does from source.
+- If a precompiled script fails to load, the loader can still load independent scripts.
+- A source reload can no longer replace a script in a precompiled bundle.
+
+### Compatibility
+
+- Make precompiled exports from Wild v0.1.0 again with the new editor and matching templates.
+
 ## [0.1.0] - 2026-12-06
 
 Label: `Godot 4.7.2 — Wild v0.1.0`.

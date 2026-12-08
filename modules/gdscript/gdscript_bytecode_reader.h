@@ -41,31 +41,56 @@ class GDScriptBytecodeLoadProfile;
 // Internal loader for trusted compiler output. The artifact digest detects
 // corruption and mixed generations; it is not an authenticity guarantee.
 class GDScriptBytecodeReader {
+	friend struct TestGDScriptBytecodeReaderInternalsAccessor;
+	struct GlobalBinding {
+		GDScriptFunction *function = nullptr;
+		int ip = 0;
+		StringName name;
+	};
 	struct ResourceBinding {
-		// Both references are borrowed until the owning transaction completes.
+		// The linked script owns the destination. The graph owns the descriptor image.
 		Variant *destination = nullptr;
 		GDScriptBytecodeView descriptor;
+	};
+	struct LoadEvent {
+		int owner = -1;
+		int dependency = -1;
+		GDScriptBytecodeView resource;
 	};
 	struct LoadOwner {
 		Ref<ResourceLoader::LoadToken> token;
 		Thread::ID thread = 0;
 	};
-	struct ReadContext {
+	enum class ScriptState : uint8_t {
+		PENDING,
+		BINDING,
+		INITIALIZING,
+		READY,
+	};
+	struct ReadContext : RefCounted {
+		GDScriptBytecodeImage image;
+		HashMap<String, int> roots;
+		Vector<Vector<int>> members;
+		Vector<HashSet<int>> dependencies;
+		Vector<ScriptState> states;
+		int pending_roots = 0;
+		bool cache_resources = false;
+		bool logical_request = false;
 		bool valid = true;
 		GDScriptBytecodeLoadProfile *profile = nullptr;
 		Vector<Ref<GDScript>> scripts;
 		Vector<MethodBind *> native_bindings;
-		Vector<bool> reused;
 		Vector<Variant> containers;
 		GDScriptBytecodeView container_data;
-		GDScriptBytecodeView initializers;
-		Vector<int> outer_classes;
+		Vector<Vector<LoadEvent>> loads;
+		HashSet<int> image_users;
+		void release_image();
 		Vector<uint8_t> container_states;
-		Vector<uint8_t> binding_states;
+		Vector<int> completed;
 		Vector<Vector<int>> container_dependencies;
 		Vector<Vector<ResourceBinding>> resource_bindings;
+		Vector<Vector<GlobalBinding>> global_bindings;
 		int current_script = -1;
-		int next_initializer = 0;
 		bool resolving_resources = false;
 		int resource_load_depth = 0;
 		int resolve_depth = 0;
@@ -73,6 +98,7 @@ class GDScriptBytecodeReader {
 		ReadContext *previous = nullptr;
 	};
 	static thread_local ReadContext *initializing_context;
+	static HashMap<String, Ref<ReadContext>> pending_graphs;
 	static Mutex resource_mutex;
 	static HashMap<String, LoadOwner> resource_owners;
 
@@ -81,12 +107,13 @@ class GDScriptBytecodeReader {
 	static Variant load_value(const GDScriptBytecodeView &p_value, ReadContext &r_context);
 	static void load_value_into(const GDScriptBytecodeView &p_value, Variant &r_value, ReadContext &r_context);
 	static bool resolve_script_values(int p_index, ReadContext &r_context);
-	static bool initialize_until(int p_position, ReadContext &r_context);
-	static bool prepare_resource_script(int p_index, ReadContext &r_context);
+	static Ref<GDScript> load_root(int p_root, ReadContext &r_context, GDScriptBytecodeLoadProfile &r_profile);
+	static bool bind_script(int p_index, ReadContext &r_context);
+	static Error request_script(int p_index, ReadContext &r_context);
+	static Error prepare_resource_script(int p_index, ReadContext &r_context);
 	static bool fill_container(int p_index, ReadContext &r_context);
 	static ContainerType load_container_type(const GDScriptBytecodeView &p_data, ReadContext &r_context);
 	static bool create_containers(const GDScriptBytecodeView &p_data, ReadContext &r_context);
-	static bool fill_containers(const GDScriptBytecodeView &p_data, const Vector<int> &p_order, ReadContext &r_context);
 	static PropertyInfo load_property_info(const GDScriptBytecodeView &p_data);
 	static MethodInfo load_method_info(const GDScriptBytecodeView &p_data, ReadContext &r_context);
 	static GDScriptDataType load_type(const GDScriptBytecodeView &p_data, GDScript *p_owner, ReadContext &r_context);
@@ -95,6 +122,7 @@ class GDScriptBytecodeReader {
 	static bool load_script(GDScript *p_script, const GDScriptBytecodeView &p_data, ReadContext &r_context);
 
 public:
+	static void clear_cache();
 	// An isolated graph does not replace any cached generation.
 	static Ref<GDScript> load(const String &p_path);
 	static Ref<GDScript> load_resource(const String &p_path, const String &p_original_path, bool p_cache_resources);

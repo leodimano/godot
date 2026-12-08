@@ -42,6 +42,7 @@ class GDScriptBytecodeView;
 // Relocatable metadata tables. This validates the image envelope, not VM instructions.
 class GDScriptBytecodeImage {
 	friend class GDScriptBytecodeView;
+	friend struct TestGDScriptBytecodeReaderInternalsAccessor;
 	Vector<uint8_t> buffer;
 	Vector<Variant> atoms;
 	uint32_t node_count = 0;
@@ -70,6 +71,7 @@ public:
 	static constexpr uint32_t dictionary_bucket_count(uint32_t p_count) { return Math::next_power_of_2(p_count) / 2; }
 	static _FORCE_INLINE_ uint32_t dictionary_bucket(uint32_t p_hash, uint32_t p_buckets) { return hash_fmix32(p_hash) & (p_buckets - 1); }
 	static uint32_t key_hash(const Variant &p_key);
+	void clear();
 	Error open(const Vector<uint8_t> &p_bytes);
 	GDScriptBytecodeView root() const;
 };

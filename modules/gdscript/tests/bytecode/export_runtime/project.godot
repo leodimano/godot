@@ -5,7 +5,9 @@ config/name="Precompiled GDScript"
 run/main_scene="res://main.tscn"
 
 [autoload]
+LocalScene="res://startup.tscn"
 Startup="*res://startup.gd"
+SceneStartup="*res://scene_startup.tscn"
 
 [display]
 window/size/viewport_width=800

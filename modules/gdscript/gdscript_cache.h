@@ -57,6 +57,9 @@ private:
 	GDScriptParser *parser = nullptr;
 	GDScriptAnalyzer *analyzer = nullptr;
 	Status status = EMPTY;
+#ifdef TOOLS_ENABLED
+	Vector<GDScriptLoadEvents> stage_events;
+#endif
 	Error result = OK;
 	String path;
 	uint32_t source_hash = 0;

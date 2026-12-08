@@ -872,6 +872,12 @@ void GDScriptParser::parse_program() {
 Ref<GDScriptParserRef> GDScriptParser::get_depended_parser_for(const String &p_path) {
 	Ref<GDScriptParserRef> ref;
 	if (depended_parsers.has(p_path)) {
+#ifdef TOOLS_ENABLED
+		// A cached parser skips get_parser(), which normally records this dependency.
+		if (GDScriptLoadEventScope::is_recording() && !script_path.is_empty() && script_path != p_path) {
+			GDScriptLoadEventScope::record({ p_path, StringName(), script_path });
+		}
+#endif
 		ref = depended_parsers[p_path];
 	} else {
 		Error err = OK;

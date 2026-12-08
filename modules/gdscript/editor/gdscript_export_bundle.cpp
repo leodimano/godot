@@ -30,6 +30,7 @@
 
 #include "gdscript_export_bundle.h"
 
+#include "../gdscript.h"
 #include "../gdscript_bytecode_envelope.h"
 
 #include "core/config/project_settings.h"
@@ -37,6 +38,7 @@
 #include "core/io/file_access_memory.h"
 #include "core/io/json.h"
 #include "core/io/resource_format_binary.h"
+#include "core/io/resource_loader.h"
 #include "core/os/os.h"
 
 Error GDScriptExportBundle::collect_file(const String &p_path, const Vector<uint8_t> &p_data, bool &r_skip) {
@@ -124,6 +126,17 @@ Error GDScriptExportBundle::finish(HashSet<String> &r_selected_paths, Vector<Str
 		const String bundle_path = ProjectSettings::get_singleton()->globalize_path(directory.path_join("scripts.gdbc"));
 		const String log_path = ProjectSettings::get_singleton()->globalize_path(directory.path_join("compiler.log"));
 		Dictionary request;
+		// The analyzer needs the root script of a scene autoload for type inference.
+		Dictionary scene_scripts;
+		for (const KeyValue<StringName, ProjectSettings::AutoloadInfo> &entry : ProjectSettings::get_singleton()->get_autoload_list()) {
+			if (entry.value.is_singleton && ResourceLoader::get_resource_type(entry.value.path) == "PackedScene") {
+				const String path = GDScriptLanguage::get_singleton()->get_scene_autoload_script_path(entry.key);
+				if (!path.is_empty()) {
+					scene_scripts[entry.key] = path;
+				}
+			}
+		}
+		request["scene_scripts"] = scene_scripts;
 		request["sources"] = compiler_sources;
 		request["response"] = response_path;
 		request["bundle"] = bundle_path;

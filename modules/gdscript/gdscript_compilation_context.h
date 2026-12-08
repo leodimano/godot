@@ -32,18 +32,82 @@
 
 #include "core/templates/safe_refcount.h"
 
-class GDScript;
+#ifdef TOOLS_ENABLED
+#include "core/string/string_name.h"
+#include "core/templates/vector.h"
+
+struct GDScriptLoadEvent {
+	String path;
+	// A resource preload has a native type. A script dependency has an owner path.
+	StringName resource_type;
+	String owner;
+
+	bool operator==(const GDScriptLoadEvent &p_other) const {
+		return path == p_other.path && resource_type == p_other.resource_type && owner == p_other.owner;
+	}
+};
+using GDScriptLoadEvents = Vector<GDScriptLoadEvent>;
+
+// The analyzer can resolve a member in another parser or reuse its cached result.
+// Keep the ordered load events with that result so both routes record the same dependencies.
+class GDScriptLoadEventScope {
+	static SafeFlag worker_active;
+	static thread_local GDScriptLoadEvents *current;
+	GDScriptLoadEvents *previous = nullptr;
+	bool propagate = true;
+	bool enabled = false;
+	void enter(GDScriptLoadEvents &r_events);
+
+public:
+	enum Stage {
+		INHERITANCE,
+		INTERFACE,
+		BODY,
+		STAGE_COUNT,
+	};
+	class Worker {
+	public:
+		Worker() { worker_active.set(); }
+		~Worker() { worker_active.clear(); }
+	};
+	static bool in_worker() { return worker_active.is_set(); }
+
+	// A type obtained from a live scene autoload already has a loaded script.
+	class IgnoreSceneType {
+		GDScriptLoadEvents *previous = nullptr;
+
+	public:
+		explicit IgnoreSceneType(bool p_scene_type) {
+			if (p_scene_type && current) {
+				previous = current;
+				current = nullptr;
+			}
+		}
+		~IgnoreSceneType() {
+			if (previous) {
+				current = previous;
+			}
+		}
+	};
+	explicit GDScriptLoadEventScope(GDScriptLoadEvents &r_events, bool p_propagate = true);
+	GDScriptLoadEventScope(Vector<GDScriptLoadEvents> &r_stages, Stage p_stage);
+	GDScriptLoadEventScope(const GDScriptLoadEventScope &) = delete;
+	GDScriptLoadEventScope &operator=(const GDScriptLoadEventScope &) = delete;
+	~GDScriptLoadEventScope();
+	static bool is_recording() { return current != nullptr; }
+	static void record(const GDScriptLoadEvent &p_event);
+	static void include(const GDScriptLoadEvents &p_events);
+};
+#endif
 
 // Target policy for an isolated export compiler process. Never execute project
 // static initializers while constructing an exported script graph.
 class GDScriptCompilationContext {
 	static SafeNumeric<uint64_t> source_pipeline_entries;
-	static SafeNumeric<uint64_t> initialization_sequence;
 
 public:
 	static bool is_compile_only();
 	static bool is_debug_compilation();
-	static void record_initialization_order(GDScript *p_script);
 	static void record_source_pipeline_entry();
 	static uint64_t get_source_pipeline_entries();
 };

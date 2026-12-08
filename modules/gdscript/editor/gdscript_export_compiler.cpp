@@ -33,6 +33,7 @@
 #include "../gdscript_compilation_context.h"
 #include "gdscript_bytecode_writer.h"
 
+#include "core/config/project_settings.h"
 #include "core/io/file_access.h"
 #include "core/io/json.h"
 #include "core/io/resource_loader.h"
@@ -60,6 +61,21 @@ void GDScriptExportCompiler::initialize() {
 	Dictionary result;
 	Array excluded;
 	Error error = OK;
+	const Variant scene_scripts_value = request.get("scene_scripts", Dictionary());
+	ERR_FAIL_COND_MSG(scene_scripts_value.get_type() != Variant::DICTIONARY, "Invalid scene autoload script table.");
+	const Dictionary scene_scripts = scene_scripts_value;
+	// Reserve the same names as game startup, without creating the autoload nodes.
+	for (const KeyValue<StringName, ProjectSettings::AutoloadInfo> &entry : ProjectSettings::get_singleton()->get_autoload_list()) {
+		if (entry.value.is_singleton) {
+			GDScriptLanguage::get_singleton()->add_global_constant(entry.key, Variant());
+			if (scene_scripts.has(entry.key)) {
+				const Variant path = scene_scripts[entry.key];
+				ERR_FAIL_COND_MSG(path.get_type() != Variant::STRING || !String(path).begins_with("res://"), "Invalid scene autoload script path.");
+				GDScriptLanguage::get_singleton()->set_export_scene_script(entry.key, path);
+			}
+		}
+	}
+	GDScriptLoadEventScope::Worker record_loads;
 	for (const String &path : paths) {
 		if (!path.begins_with("res://") || sources[path].get_type() != Variant::STRING) {
 			result["failure"] = "Invalid compiler source input: " + path;

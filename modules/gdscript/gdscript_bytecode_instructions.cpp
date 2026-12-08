@@ -194,7 +194,7 @@ int instruction_width(const int *p_code, int p_remaining, int p_instruction_args
 
 } // namespace
 
-bool GDScriptBytecodeInstructions::validate_layout(const Vector<int> &p_code, int p_instruction_args_size, const Vector<int> &p_default_arguments) {
+bool GDScriptBytecodeInstructions::validate_layout(const Vector<int> &p_code, int p_instruction_args_size, const Vector<int> &p_default_arguments, Vector<int> *r_global_instructions) {
 	const int size = p_code.size();
 	if (size == 0 || p_instruction_args_size < 0) {
 		return false;
@@ -230,6 +230,9 @@ bool GDScriptBytecodeInstructions::validate_layout(const Vector<int> &p_code, in
 			continue;
 		}
 		const int opcode = code[ip];
+		if (r_global_instructions && (opcode == Function::OPCODE_STORE_GLOBAL || opcode == Function::OPCODE_STORE_NAMED_GLOBAL)) {
+			r_global_instructions->push_back(ip);
+		}
 		int jump_offset = 0;
 		if (opcode == Function::OPCODE_JUMP) {
 			jump_offset = 1;

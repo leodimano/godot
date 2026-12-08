@@ -20,6 +20,103 @@ Wild is a fork of Godot 4.7.2-stable
   Godot project. A development build is not an official release test.
 - Write in ASD-STE100 (Simplified Technical English).
 
+## Unreleased
+
+### 2026-12-08 - Global names of autoloads in precompiled exports
+
+**Cause.** The export compiler did not register singleton autoload names or
+get the root script of a scene autoload for type checks. The image used the
+compiler's global slot number, which could differ in the template. The first
+load resolved values and ran static initializers for the whole bundle. A
+failure could stop an independent script. A source reload could replace
+functions in a compiled script.
+
+**Change.** The export compiler registers singleton autoload names and uses
+the root script of each scene autoload for type checks. It records preloads
+and script dependencies for each script in schema 5. When the game first
+loads a script, the loader resolves names against registered globals, checks
+dependencies and runs static initializers. A function reads scene autoload
+members at run time.
+
+A nested load uses the same script object. A retry keeps the static values
+of completed dependencies. After a wait, the loader checks the owner before
+it tries again. A source reload request skips precompiled scripts and gives
+a message in a debug build.
+
+**Results.** Checks on Windows before the change and during development:
+
+- With the editor from `71e43999bb`, the original project printed
+  `GLOBAL true true` from source. Its pack export failed on `Startup`.
+- With the same editor, the extended test project passed its source checks.
+  The Debug export without compression failed on `SceneStartup`.
+- After the test used the return type of a scene autoload method, the source
+  checks still passed. The export compiler could not infer that type.
+- With a subject script that did not name an autoload, the isolated worker
+  passed the Debug and Release checks. It rejected a changed source hash and
+  a reference to a non-singleton autoload. With the new subject script, the
+  worker failed on `MustNotRun`.
+- The source compiler rejected assignments to both singleton names, `Engine`,
+  `Node`, the global script class and `OK`. The fixture changed an autoload
+  member and read the new value.
+- Local MinGW syntax checks passed for the changed C++ files and the reader
+  test. The four Python tests for the source identity passed.
+
+Checks on Windows x86_64 with official builds of the final change (editor
+with tests, debug template, release template):
+
+- The original project exported as a precompiled pack. The release template
+  ran the pack and printed `GLOBAL true true`.
+- The export compiler test passed: Debug and Release images, a changed source
+  hash, a scene autoload, and a reference to a non-singleton autoload.
+- The export runtime test passed for Debug and Release, each without
+  compression and with Zstandard, with no source in the pack. It includes a
+  custom resource loader script, deferred static initializers, the load
+  order of preloads, cycles through a scene, and a run with the unchanged
+  autoload configuration. The loader rejected a missing autoload global and
+  a missing selected dependency.
+- The debugger test passed on a precompiled export: a breakpoint, two steps,
+  logical paths and lines, locals and members, continue, no source compilation.
+- The GDScript unit cases passed: 35 cases, 1,452 assertions. They include the
+  rejection of older image layouts, two threads where the load of one script
+  fails, a failed dependency, a static initializer error, a refused source
+  reload and the release of the decoded image.
+- The GDScript script suites passed: 6 cases, 58,690 assertions.
+- The full engine test set passed 1,418 of 1,420 cases. The same set passed
+  1,414 of 1,416 cases on `main` at `71e43999bb`. The two failed cases are
+  the same in the two builds (see Limits).
+
+Four independent reviews read the change. The last review found no defect
+that prevents the merge. The Limits list the differences that stay.
+
+**Limits.** There was no check of this change on Android, Web, Linux, macOS
+or iOS. No real application was tested. The full engine test set has two
+failures. Both `[JSON] Serialization` and `[String] Number to string`
+also fail on `main` at `71e43999bb` with the same build tools.
+
+For a function default that depends on a scene constant, reflection can
+return null. Source can report a folded value if the scene already exists.
+A function in the export reads the current member if the game replaces
+the singleton's script. Source can keep the value it folded before that
+change. Class constants and member defaults can still use a scene autoload
+value that the compiler folded. Enum values and annotation arguments also
+need compile-time values. The worker can see a scene type before source would
+see it. The graph keeps script objects while roots are pending. One
+unrequested root with a resource constant keeps the decoded image until
+shutdown if the game never requests that root.
+
+After a missing global makes a script invalid, a later dependency can use
+the same script object if the engine has since registered the name. Source
+keeps that object invalid until a reload. The reader retries the binding so
+scripts in the bundle keep their references to the same object.
+
+If a dependency reports a static initializer call error, the loader returns
+the dependent script as invalid. The source loader returns it as valid.
+If two dependencies fail, the last error determines the result for the
+dependent script. A missing preload gives null. An unknown global gives an
+invalid script.
+
+**Commits.** pending
+
 ## Wild v0.1.0
 
 ### 2026-11-29 — Web: the browser keeps the compiled engine code

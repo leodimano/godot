@@ -82,6 +82,20 @@ class GDScriptCompiler {
 		List<HashMap<StringName, GDScriptCodeGenerator::Address>> locals_stack;
 		bool is_static = false;
 
+#ifdef TOOLS_ENABLED
+		bool emitting_local_constant = false;
+#endif
+
+		GDScriptCodeGenerator::Address finish_constant_container(const GDScriptCodeGenerator::Address &p_value) {
+#ifdef TOOLS_ENABLED
+			// Source reduction freezes each container it constructs in a constant.
+			if (emitting_local_constant && (p_value.type.builtin_type == Variant::ARRAY || p_value.type.builtin_type == Variant::DICTIONARY)) {
+				generator->write_call_builtin_type(GDScriptCodeGenerator::Address(), p_value, p_value.type.builtin_type, SNAME("make_read_only"), {});
+			}
+#endif
+			return p_value;
+		}
+
 		GDScriptCodeGenerator::Address add_local(const StringName &p_name, const GDScriptDataType &p_type) {
 			uint32_t addr = generator->add_local(p_name, p_type);
 			locals[p_name] = GDScriptCodeGenerator::Address(GDScriptCodeGenerator::Address::LOCAL_VARIABLE, addr, p_type);

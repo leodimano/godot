@@ -31,6 +31,7 @@
 #include "gdscript_cache.h"
 
 #include "gdscript.h"
+#include "gdscript_bytecode_reader.h"
 #ifndef GDSCRIPT_NO_COMPILER
 #include "gdscript_analyzer.h"
 #include "gdscript_compiler.h"
@@ -72,6 +73,13 @@ Error GDScriptParserRef::raise_status(Status p_new_status) {
 	ERR_FAIL_COND_V(clearing, ERR_BUG);
 	ERR_FAIL_COND_V(parser == nullptr && status != EMPTY, ERR_BUG);
 
+#ifdef TOOLS_ENABLED
+	if (GDScriptLoadEventScope::is_recording() && !stage_events.is_empty()) {
+		for (int stage = INHERITANCE_SOLVED; stage <= MIN(p_new_status, status); stage++) {
+			GDScriptLoadEventScope::include(stage_events[stage - INHERITANCE_SOLVED]);
+		}
+	}
+#endif
 	if (p_new_status < status) {
 		return OK;
 	}
@@ -96,14 +104,23 @@ Error GDScriptParserRef::raise_status(Status p_new_status) {
 			} break;
 			case PARSED: {
 				status = INHERITANCE_SOLVED;
+#ifdef TOOLS_ENABLED
+				GDScriptLoadEventScope event_scope(stage_events, GDScriptLoadEventScope::INHERITANCE);
+#endif
 				result = get_analyzer()->resolve_inheritance();
 			} break;
 			case INHERITANCE_SOLVED: {
 				status = INTERFACE_SOLVED;
+#ifdef TOOLS_ENABLED
+				GDScriptLoadEventScope event_scope(stage_events, GDScriptLoadEventScope::INTERFACE);
+#endif
 				result = get_analyzer()->resolve_interface();
 			} break;
 			case INTERFACE_SOLVED: {
 				status = FULLY_SOLVED;
+#ifdef TOOLS_ENABLED
+				GDScriptLoadEventScope event_scope(stage_events, GDScriptLoadEventScope::BODY);
+#endif
 				result = get_analyzer()->resolve_body();
 			} break;
 			case FULLY_SOLVED: {
@@ -127,6 +144,11 @@ void GDScriptParserRef::clear() {
 	parser = nullptr;
 	analyzer = nullptr;
 	status = EMPTY;
+#ifdef TOOLS_ENABLED
+	if (GDScriptLoadEventScope::in_worker()) {
+		stage_events.clear();
+	}
+#endif
 	result = OK;
 	source_hash = 0;
 
@@ -228,6 +250,11 @@ Ref<GDScriptParserRef> GDScriptCache::get_parser(const String &p_path, GDScriptP
 	MutexLock lock(singleton->mutex);
 	Ref<GDScriptParserRef> ref;
 	if (!p_owner.is_empty() && p_path != p_owner) {
+#ifdef TOOLS_ENABLED
+		if (GDScriptLoadEventScope::is_recording()) {
+			GDScriptLoadEventScope::record({ p_path, StringName(), p_owner });
+		}
+#endif
 		singleton->dependencies[p_owner].insert(p_path);
 		singleton->parser_inverse_dependencies[p_path].insert(p_owner);
 	}
@@ -314,6 +341,11 @@ Ref<GDScript> GDScriptCache::get_shallow_script(const String &p_path, Error &r_e
 	MutexLock lock(singleton->mutex);
 
 	if (!p_owner.is_empty() && p_path != p_owner) {
+#ifdef TOOLS_ENABLED
+		if (GDScriptLoadEventScope::is_recording()) {
+			GDScriptLoadEventScope::record({ p_path, StringName(), p_owner });
+		}
+#endif
 		singleton->dependencies[p_owner].insert(p_path);
 	}
 	if (singleton->full_gdscript_cache.has(p_path)) {
@@ -357,6 +389,11 @@ Ref<GDScript> GDScriptCache::get_full_script(const String &p_path, Error &r_erro
 	MutexLock lock(singleton->mutex);
 
 	if (!p_owner.is_empty() && p_path != p_owner) {
+#ifdef TOOLS_ENABLED
+		if (GDScriptLoadEventScope::is_recording()) {
+			GDScriptLoadEventScope::record({ p_path, StringName(), p_owner });
+		}
+#endif
 		singleton->dependencies[p_owner].insert(p_path);
 	}
 
@@ -488,6 +525,7 @@ void GDScriptCache::clear() {
 		return;
 	}
 	singleton->cleared = true;
+	GDScriptBytecodeReader::clear_cache();
 
 #ifndef GDSCRIPT_NO_COMPILER
 	singleton->parser_inverse_dependencies.clear();

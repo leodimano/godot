@@ -37,6 +37,9 @@
 
 class GDScriptAnalyzer {
 	GDScriptParser *parser = nullptr;
+#ifdef TOOLS_ENABLED
+	GDScriptParser::ExpressionNode *parent_expression = nullptr;
+#endif
 
 	template <typename Fn>
 	class Finally {
@@ -95,6 +98,7 @@ class GDScriptAnalyzer {
 	void resolve_return(GDScriptParser::ReturnNode *p_return);
 
 	// Reduction functions.
+	void reduce_expression_value(GDScriptParser::ExpressionNode *p_expression, bool p_is_root);
 	void reduce_expression(GDScriptParser::ExpressionNode *p_expression, bool p_is_root = false);
 	void reduce_array(GDScriptParser::ArrayNode *p_array);
 	void reduce_assignment(GDScriptParser::AssignmentNode *p_assignment);

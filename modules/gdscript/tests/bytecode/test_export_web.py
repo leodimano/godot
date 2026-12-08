@@ -108,7 +108,7 @@ def main():
                             manifest = json.loads(files[".godot/compiled/gdscript.manifest.json"])
                             assert manifest["debug"] == (profile == "debug"), manifest
                             assert manifest["compression"] == ("zstd" if compression else "none"), manifest
-                            assert len(manifest["script_paths"]) == 4, manifest
+                            assert len(manifest["script_paths"]) == 18, manifest
                             console = []
                             page_errors = []
                             page = browser.new_page()

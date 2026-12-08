@@ -48,6 +48,7 @@ class GDScriptBytecodeWriter {
 		Dictionary rejected_native_classes;
 		Array native_bindings;
 		HashMap<MethodBind *, int> native_binding_indices;
+		Vector<StringName> global_names_by_slot;
 		Vector<GDScript *> scripts;
 		HashMap<GDScript *, int> indices;
 		Vector<Variant> containers;

@@ -33,6 +33,8 @@
 #include "../gdscript_bytecode_compatibility.gen.h"
 #include "../gdscript_bytecode_data.h"
 #include "../gdscript_bytecode_format.h"
+#include "../gdscript_bytecode_instructions.h"
+#include "../gdscript_cache.h"
 #include "../gdscript_compilation_context.h"
 #include "gdscript_bytecode_image_writer.h"
 
@@ -42,7 +44,6 @@
 #include "core/io/resource_uid.h"
 #include "core/object/class_db.h"
 #include "core/object/method_bind.h"
-#include "core/templates/rb_map.h"
 #include "core/variant/container_type_validate.h"
 
 template <typename T>
@@ -326,7 +327,6 @@ Dictionary GDScriptBytecodeWriter::save_function(GDScriptFunction *p_function, W
 	data["argument_types"] = arguments;
 	data["method_info"] = save_method_info(p_function->method_info, r_context);
 	data["rpc_config"] = save_value(p_function->rpc_config, r_context);
-	data["code"] = p_function->code;
 	data["operator_cache_count"] = int64_t(p_function->operator_caches.size());
 	data["default_arguments"] = p_function->default_arguments;
 	Array constants;
@@ -362,6 +362,28 @@ Dictionary GDScriptBytecodeWriter::save_function(GDScriptFunction *p_function, W
 	for (const StringName &name : p_function->global_names) {
 		names.push_back(name);
 	}
+	Vector<int> code = p_function->code;
+	Vector<int> global_instructions;
+	if (!GDScriptBytecodeInstructions::validate_layout(code, p_function->_instruction_args_size, p_function->default_arguments, &global_instructions)) {
+		r_supported = false;
+		return {};
+	}
+	HashMap<int, int> name_indices;
+	for (int ip : global_instructions) {
+		if (code[ip] == GDScriptFunction::OPCODE_STORE_GLOBAL) {
+			const int slot = code[ip + 2];
+			if (slot < 0 || slot >= r_context.global_names_by_slot.size() || r_context.global_names_by_slot[slot] == StringName()) {
+				r_supported = false;
+				return {};
+			}
+			if (!name_indices.has(slot)) {
+				name_indices.insert(slot, names.size());
+				names.push_back(r_context.global_names_by_slot[slot]);
+			}
+			code.write[ip + 2] = name_indices[slot];
+		}
+	}
+	data["code"] = code;
 	data["global_names"] = names;
 	Array temporary_slots;
 	for (const Pair<int, Variant::Type> &slot : p_function->temporary_slots) {
@@ -522,6 +544,24 @@ Dictionary GDScriptBytecodeWriter::save_function(GDScriptFunction *p_function, W
 Dictionary GDScriptBytecodeWriter::save_script(GDScript *p_script, WriteContext &r_context) {
 	require_native_class(p_script->get_instance_base_type(), r_context);
 	Dictionary data;
+	Array loads;
+	for (const GDScriptLoadEvent &event : p_script->load_events) {
+		if (!event.owner.is_empty()) {
+			Array dependency;
+			dependency.push_back(add_script(GDScriptCache::get_cached_script(event.owner).ptr(), r_context));
+			dependency.push_back(add_script(GDScriptCache::get_cached_script(event.path).ptr(), r_context));
+			loads.push_back(dependency);
+		} else {
+			Dictionary preload;
+			preload["kind"] = "resource";
+			preload["class"] = event.resource_type;
+			preload["path"] = event.path;
+			require_native_class(event.resource_type, r_context);
+			discover_resource_scripts(event.path, r_context);
+			loads.push_back(preload);
+		}
+	}
+	data["loads"] = loads;
 	data["owner"] = p_script->_owner ? add_script(p_script->_owner, r_context) : -1;
 	data["abstract"] = p_script->_is_abstract;
 	data["tool"] = p_script->tool;
@@ -642,6 +682,11 @@ Error GDScriptBytecodeWriter::save_scripts_internal(const TypedArray<GDScript> &
 	if (p_scripts.is_empty()) {
 		return ERR_INVALID_PARAMETER;
 	}
+	const GDScriptLanguage *language = GDScriptLanguage::get_singleton();
+	context.global_names_by_slot.resize(language->get_global_array_size());
+	for (const KeyValue<StringName, int> &entry : language->get_global_map()) {
+		context.global_names_by_slot.write[entry.value] = entry.key;
+	}
 	for (const Ref<GDScript> script : p_scripts) {
 		if (!(script.is_valid() && script->is_valid())) {
 			return ERR_INVALID_PARAMETER;
@@ -680,25 +725,6 @@ Error GDScriptBytecodeWriter::save_scripts_internal(const TypedArray<GDScript> &
 			}
 		}
 	}
-	RBMap<uint64_t, int> initialization_order;
-	for (int index = 0; index < context.scripts.size(); index++) {
-		GDScript *script = context.scripts[index];
-		if (script->static_initializer) {
-			// Source reload initializes the outer class and recursively its owned
-			// classes, in declaration order. Do not run an inner initializer twice.
-			while (script->_owner) {
-				script = script->_owner;
-			}
-			if (!script->compilation_initialization_order) {
-				return ERR_UNAVAILABLE;
-			}
-			initialization_order.insert(script->compilation_initialization_order, context.indices[script]);
-		}
-	}
-	Array initializers;
-	for (const KeyValue<uint64_t, int> &entry : initialization_order) {
-		initializers.push_back(entry.value);
-	}
 	Dictionary data;
 	data["abi"] = GDScriptBytecodeFormat::SCHEMA_ID;
 	data["vm_source_sha256"] = GDSCRIPT_BYTECODE_VM_SOURCE_SHA256;
@@ -708,7 +734,6 @@ Error GDScriptBytecodeWriter::save_scripts_internal(const TypedArray<GDScript> &
 	data["root"] = 0;
 	data["scripts"] = scripts;
 	data["containers"] = containers;
-	data["initializers"] = initializers;
 	return save_metadata(data, p_path);
 }
 

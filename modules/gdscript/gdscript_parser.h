@@ -122,6 +122,10 @@ public:
 		};
 		TypeSource type_source = UNDETECTED;
 
+#ifdef TOOLS_ENABLED
+		// The game only obtains a scene singleton's script type from its live node.
+		bool scene_autoload = false;
+#endif
 		bool is_constant = false;
 		bool is_read_only = false;
 		bool is_meta_type = false;
@@ -235,6 +239,9 @@ public:
 		void operator=(const DataType &p_other) {
 			kind = p_other.kind;
 			type_source = p_other.type_source;
+#ifdef TOOLS_ENABLED
+			scene_autoload = p_other.scene_autoload;
+#endif
 			is_read_only = p_other.is_read_only;
 			is_constant = p_other.is_constant;
 			is_meta_type = p_other.is_meta_type;
@@ -362,6 +369,17 @@ public:
 
 	struct ExpressionNode : public Node {
 		// Base type for all expression kinds.
+#ifdef TOOLS_ENABLED
+		bool reads_scene_constant = false;
+#endif
+		bool has_folded_value() const {
+#ifdef TOOLS_ENABLED
+			if (reads_scene_constant) {
+				return false;
+			}
+#endif
+			return is_constant;
+		}
 		bool reduced = false;
 		bool is_constant = false;
 		Variant reduced_value;
@@ -563,7 +581,13 @@ public:
 	};
 
 	struct ClassNode : public Node {
+#ifdef TOOLS_ENABLED
+		Vector<GDScriptLoadEvents> stage_events;
+#endif
 		struct Member {
+#ifdef TOOLS_ENABLED
+			GDScriptLoadEvents load_events;
+#endif
 			enum Type {
 				UNDEFINED,
 				CLASS,

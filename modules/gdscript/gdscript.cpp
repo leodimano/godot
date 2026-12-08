@@ -57,6 +57,7 @@
 #include "core/config/project_settings.h"
 #include "core/core_constants.h"
 #include "core/io/file_access.h"
+#include "scene/main/node.h"
 #include "scene/resources/packed_scene.h"
 #include "scene/scene_string_names.h"
 
@@ -503,6 +504,10 @@ String GDScript::get_class_icon_path() const {
 
 bool GDScript::_update_exports(bool *r_err, bool p_recursive_call, PlaceHolderScriptInstance *p_instance_to_update, bool p_base_exports_changed) {
 #ifdef TOOLS_ENABLED
+	// Source analysis replaces the signal table, including pending default values.
+	if (!compiled_bundle.is_empty()) {
+		return false;
+	}
 
 	static Vector<GDScript *> base_caches;
 	if (!p_recursive_call) {
@@ -741,9 +746,21 @@ void GDScript::_restore_old_static_data() {
 
 #endif
 
+#ifdef DEBUG_ENABLED
+static void print_precompiled_reload_message(const GDScript &p_script) {
+	print_line(vformat("Cannot reload precompiled GDScript '%s' from source.", p_script.get_script_path()));
+}
+#endif
+
 Error GDScript::reload(bool p_keep_state) {
+	// A linked bundle owns these functions and constant slots across requests.
+	if (!compiled_bundle.is_empty()) {
+#ifdef DEBUG_ENABLED
+		print_precompiled_reload_message(*this);
+#endif
+		return ERR_UNAVAILABLE;
+	}
 #ifdef GDSCRIPT_NO_COMPILER
-	// Reject without clearing an already loaded compiled generation.
 	return ERR_UNAVAILABLE;
 #else
 	if (reloading) {
@@ -820,6 +837,13 @@ Error GDScript::reload(bool p_keep_state) {
 #endif
 
 	valid = false;
+#ifdef TOOLS_ENABLED
+	// Nested resource and dependency loads compile separate scripts.
+	if (GDScriptLoadEventScope::in_worker()) {
+		load_events.clear();
+	}
+	GDScriptLoadEventScope event_scope(load_events, false);
+#endif
 	GDScriptCompilationContext::record_source_pipeline_entry();
 	GDScriptParser parser;
 	Error err;
@@ -891,7 +915,6 @@ Error GDScript::reload(bool p_keep_state) {
 	}
 #endif
 
-	GDScriptCompilationContext::record_initialization_order(this);
 	if (can_run && !GDScriptCompilationContext::is_compile_only()) {
 		err = _static_init();
 		if (err) {
@@ -2165,6 +2188,24 @@ Variant GDScriptLanguage::get_any_global_constant(const StringName &p_name) {
 	ERR_FAIL_V_MSG(Variant(), vformat("Could not find any global constant with name: %s.", p_name));
 }
 
+String GDScriptLanguage::get_scene_autoload_script_path(const StringName &p_name) {
+#ifdef TOOLS_ENABLED
+	if (const String *path = export_scene_scripts.getptr(p_name)) {
+		return *path;
+	}
+#endif
+	if (has_any_global_constant(p_name)) {
+		Node *node = Object::cast_to<Node>(get_any_global_constant(p_name));
+		if (node) {
+			Ref<GDScript> script = node->get_script();
+			if (script.is_valid()) {
+				return script->get_script_path();
+			}
+		}
+	}
+	return String();
+}
+
 void GDScriptLanguage::remove_named_global_constant(const StringName &p_name) {
 	ERR_FAIL_COND(!named_globals.has(p_name));
 	named_globals.erase(p_name);
@@ -2497,6 +2538,15 @@ void GDScriptLanguage::reload_all_scripts() {
 }
 
 void GDScriptLanguage::reload_scripts(const Array &p_scripts, bool p_soft_reload) {
+#ifdef DEBUG_ENABLED
+	for (const Variant &entry : p_scripts) {
+		Ref<GDScript> script = entry;
+		if (script.is_valid() && !script->compiled_bundle.is_empty()) {
+			print_precompiled_reload_message(*script.ptr());
+			break;
+		}
+	}
+#endif
 #if defined(DEBUG_ENABLED) && !defined(GDSCRIPT_NO_COMPILER)
 
 	List<Ref<GDScript>> scripts;
@@ -2506,7 +2556,7 @@ void GDScriptLanguage::reload_scripts(const Array &p_scripts, bool p_soft_reload
 		SelfList<GDScript> *elem = script_list.first();
 		while (elem) {
 			// Scripts will reload all subclasses, so only reload root scripts.
-			if (elem->self()->is_root_script() && !elem->self()->get_path().is_empty()) {
+			if (elem->self()->is_root_script() && !elem->self()->get_path().is_empty() && elem->self()->compiled_bundle.is_empty()) {
 				scripts.push_back(Ref<GDScript>(elem->self())); //cast to gdscript to avoid being erased by accident
 			}
 			elem = elem->next();
