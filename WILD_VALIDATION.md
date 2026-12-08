@@ -115,7 +115,7 @@ If two dependencies fail, the last error determines the result for the
 dependent script. A missing preload gives null. An unknown global gives an
 invalid script.
 
-**Commits.** pending
+**Commits.** `5bb855ada0`
 
 ## Wild v0.1.0
 
